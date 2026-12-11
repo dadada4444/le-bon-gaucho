@@ -1,6 +1,6 @@
 // Service worker : appli utilisable hors ligne (coquille) + réception des partages Android.
 // Les données (Supabase) ne sont JAMAIS mises en cache ici.
-const VERSION = "bongaucho-v4";
+const VERSION = "bongaucho-v5";
 const SHARE_CACHE = "bongaucho-share";
 const ASSETS = [
   "./",
@@ -35,7 +35,7 @@ self.addEventListener("activate", (e) => {
 // Partage reçu : on le garde de côté, puis on ouvre la page Ajouter
 async function receiveShare(request) {
   const form = await request.formData();
-  const files = form.getAll("media").filter((f) => f && typeof f === "object" && f.size > 0).slice(0, 10);
+  const files = form.getAll("media").filter((f) => f && typeof f === "object" && f.size > 0).slice(0, 20);
   const cache = await caches.open(SHARE_CACHE);
   await cache.put("share/meta", new Response(JSON.stringify({
     title: form.get("title") || "",

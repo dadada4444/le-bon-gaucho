@@ -7,7 +7,7 @@
 const SHARE_CACHE = "bongaucho-share";
 const add = {
   editing: null, // post en cours de modification
-  files: [], // [{ file, url }] : fichiers choisis ou partagés (aperçu local), 10 au plus
+  files: [], // [{ file, url }] : fichiers choisis ou partagés (aperçu local), 20 au plus
   draft: null, // proposition en cours { kind, title, description, categories:Set, suggested:[], thumbnail_url, thumb_path, media_path }
   busy: false,
   msg: "",
@@ -20,9 +20,9 @@ const IG_HELP = `⚠️ Instagram n'a pas laissé lire ce post. Pour que l'IA r�
   <li>Laisse tourner la vidéo jusqu'au bout, puis arrête l'enregistrement.</li>
   <li>Ici, touche <b>📎 Vidéo / image / capture</b> et choisis l'enregistrement (garde le lien Instagram au-dessus), puis <b>Réanalyser</b>.</li>
 </ol>
-Pour un post photo ou un carrousel : une capture d'écran par photo, puis choisis-les toutes d'un coup avec 📎 (ou sélectionne-les dans ta galerie → Partager → Le Bon Gaucho).`;
+Pour un carrousel photo : une capture d'écran par photo (20 au plus), puis choisis-les toutes d'un coup avec 📎 (ou sélectionne-les dans ta galerie → Partager → Le Bon Gaucho).<br>Plus rapide pour un long carrousel : lance l'<b>enregistrement d'écran</b>, fais défiler les photos en restant <b>2 à 3 secondes</b> sur chacune, puis envoie la vidéo.`;
 
-const MAX_FILES = 10;
+const MAX_FILES = 20; // le maximum d'un carrousel Instagram
 const isVideo = (f) => f.type.startsWith("video/");
 const isImage = (f) => f.type.startsWith("image/");
 
@@ -220,7 +220,7 @@ async function uploadAll(draft) {
       }
       paths.push({ path: await uploadFile(`tmp/${id}-${i}.${extOf(file.type, file.name)}`, file), tmp: true });
     } else {
-      const img = await shrinkImage(file);
+      const img = keptImage ? await shrinkImage(file, 1280, 0.8) : await shrinkImage(file); // les suivantes plus légères (20 photos doivent tenir dans une requête)
       const ext = img === file ? extOf(file.type, file.name) : "jpg";
       if (!keptImage) {
         keptImage = await uploadFile(`images/${id}.${ext}`, img);

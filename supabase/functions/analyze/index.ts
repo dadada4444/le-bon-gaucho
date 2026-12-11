@@ -257,10 +257,10 @@ Deno.serve(async (req) => {
     const input = await req.json().catch(() => ({}));
     const url = typeof input.url === "string" ? input.url.trim().slice(0, 2000) : "";
     const text = typeof input.text === "string" ? input.text.trim().slice(0, 8000) : "";
-    // un ou plusieurs fichiers (ex. captures d'un carrousel Instagram), 10 au plus
+    // un ou plusieurs fichiers (ex. captures d'un carrousel Instagram), 20 au plus (le max d'Instagram)
     const mediaPaths: string[] = (Array.isArray(input.media_paths) ? input.media_paths : [input.media_path])
       .filter((p: unknown) => typeof p === "string" && p && !p.includes(".."))
-      .slice(0, 10);
+      .slice(0, 20);
     const mediaPath = mediaPaths[0] ?? "";
     const categories: string[] = Array.isArray(input.categories) ? input.categories.filter((c: unknown) => typeof c === "string").slice(0, 200) : [];
     if (!url && !text && !mediaPath) throw new HttpError(400, "Donne un lien, un texte ou un fichier.");
@@ -286,7 +286,7 @@ Deno.serve(async (req) => {
         if (type.startsWith("video/")) videos++;
         else images++;
       }
-      if (videos) ctx.push(videos > 1 ? `${videos} VIDÉOS sont jointes : regarde-les et écoute-les.` : "Une VIDÉO est jointe : regarde-la et écoute-la.");
+      if (videos) ctx.push(videos > 1 ? `${videos} VIDÉOS sont jointes : regarde-les et écoute-les.` : "Une VIDÉO est jointe : regarde-la et écoute-la. Si c'est un enregistrement d'écran où l'on fait défiler les photos d'un carrousel, lis chaque photo, y compris le texte écrit dessus, et décris l'ensemble.");
       if (images > 1) ctx.push(`${images} IMAGES sont jointes, dans l'ordre (captures d'écran d'un même post, ex. carrousel Instagram : lis-les toutes, y compris le texte écrit dessus, et décris l'ensemble).`);
       else if (images) ctx.push("Une IMAGE (capture d'écran ou photo) est jointe.");
     }
