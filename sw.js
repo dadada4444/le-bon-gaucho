@@ -1,6 +1,6 @@
 // Service worker : appli utilisable hors ligne (coquille) + réception des partages Android.
 // Les données (Supabase) ne sont JAMAIS mises en cache ici.
-const VERSION = "bongaucho-v2";
+const VERSION = "bongaucho-v3";
 const SHARE_CACHE = "bongaucho-share";
 const ASSETS = [
   "./",

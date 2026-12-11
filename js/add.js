@@ -14,6 +14,15 @@ const add = {
   msg: "",
 };
 
+// Instagram bloque les serveurs : la méthode qui marche toujours, c'est l'enregistrement d'écran
+const IG_HELP = `⚠️ Instagram n'a pas laissé lire ce post. Pour que l'IA résume la vidéo :
+<ol class="help-steps">
+  <li>Ouvre le reel dans Instagram, puis lance l'<b>enregistrement d'écran</b> d'Android (glisse deux fois du haut de l'écran → tuile « Enregistrement d'écran » ; choisis le son « Média » ou « Sons de l'appareil »).</li>
+  <li>Laisse tourner la vidéo jusqu'au bout, puis arrête l'enregistrement.</li>
+  <li>Ici, touche <b>📎 Vidéo / image / capture</b> et choisis l'enregistrement (garde le lien Instagram au-dessus), puis <b>Réanalyser</b>.</li>
+</ol>
+Pour un post photo : une simple capture d'écran suffit.`;
+
 function emptyDraft() {
   return { kind: "article", title: "", description: "", categories: new Set(), suggested: [], thumbnail_url: "", thumb_path: "", media_path: "", source: "" };
 }
@@ -42,7 +51,7 @@ function addHtml() {
       <label class="btn ghost file-btn">📎 Vidéo / image / capture
         <input type="file" accept="image/*,video/*" data-field="file" hidden />
       </label>
-      <span class="muted small">Pour Instagram : partage la vidéo ou une capture, sinon l'IA ne voit que la légende.</span>
+      <span class="muted small">Instagram bloque la lecture des liens : pour une vidéo, fais un <b>enregistrement d'écran</b> du reel et ajoute-le ici (ou partage-le vers Le Bon Gaucho), en gardant aussi le lien ci-dessus.</span>
     </div>
     ${fileInfo}
     <label>Légende ou texte <span class="muted">(facultatif)</span>
@@ -99,7 +108,7 @@ function setFile(file) {
   if (file && file.size > CONFIG.MAX_UPLOAD_MB * 1048576) {
     add.file = null;
     add.fileUrl = "";
-    setMsg(`❌ Fichier trop lourd (${(file.size / 1048576).toFixed(0)} Mo, maximum ${CONFIG.MAX_UPLOAD_MB} Mo).`);
+    setMsg(`❌ Fichier trop lourd (${(file.size / 1048576).toFixed(0)} Mo, maximum ${CONFIG.MAX_UPLOAD_MB} Mo). Pour un enregistrement d'écran, baisse la qualité vidéo dans ses réglages (720p ou moins) ou enregistre un passage plus court.`);
     return;
   }
   add.file = file || null;
@@ -214,7 +223,9 @@ async function runAnalyze() {
     if (r.thumbnail_url) draft.thumbnail_url = r.thumbnail_url;
     add.draft = draft;
     await signPaths([draft.thumb_path, draft.media_path]);
-    add.msg = r.warning ? `⚠️ ${escapeHtml(r.warning)}` : "Vérifie, corrige si besoin, puis publie.";
+    add.msg = r.warning
+      ? /instagram/.test(r.source || "") ? IG_HELP : `⚠️ ${escapeHtml(r.warning)}`
+      : "Vérifie, corrige si besoin, puis publie.";
   } catch (err) {
     add.draft = add.draft || null;
     add.msg = `❌ ${escapeHtml(err.message)}${add.draft ? "" : `<br><button type="button" class="link-btn" data-act="manual">Écrire la description moi-même</button>`}`;
