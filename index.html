@@ -23,9 +23,10 @@
         <button type="button" class="tab" data-auth-tab="signup">Créer un compte</button>
       </div>
       <form id="auth-form" novalidate>
-        <label class="signup-only" hidden>Prénom / pseudo <input name="name" autocomplete="nickname" maxlength="40" /></label>
-        <label>E-mail <input name="email" type="email" autocomplete="email" required /></label>
+        <label>Pseudo <input name="pseudo" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="30" required /></label>
         <label>Mot de passe <input name="password" type="password" autocomplete="current-password" minlength="6" required /></label>
+        <label class="signup-only" hidden>Mot de passe (encore) <input name="password2" type="password" autocomplete="new-password" minlength="6" /></label>
+        <p class="signup-only muted small" hidden>Pas d'e-mail demandé. Si tu oublies ton mot de passe, l'admin peut le réinitialiser.</p>
         <button class="btn primary wide" type="submit">Se connecter</button>
         <p class="form-msg" role="status"></p>
       </form>
@@ -67,6 +68,7 @@
       <h2>Mon compte</h2>
       <p class="muted" id="me-info"></p>
       <label>Nom affiché <input name="name" maxlength="40" autocomplete="nickname" /></label>
+      <label>Nouveau mot de passe <span class="muted">(facultatif)</span> <input name="password" type="password" autocomplete="new-password" minlength="6" /></label>
       <p class="form-msg" role="status"></p>
       <div class="actions">
         <button type="button" class="btn ghost" data-logout>Se déconnecter</button>

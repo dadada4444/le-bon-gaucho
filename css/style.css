@@ -233,7 +233,7 @@ input:focus, textarea:focus, select:focus { outline: 2px solid var(--red); outli
 .members li, .cats-admin li { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); }
 .members li.pending { background: var(--red-soft); margin: 0 -14px; padding: 10px 14px; }
 .members select { width: auto; margin: 0; flex: none; }
-.members li > div { min-width: 0; overflow-wrap: anywhere; }
+.members li > div { min-width: 0; overflow-wrap: anywhere; flex: 1; }
 
 /* ---------- Fenêtres ---------- */
 dialog.sheet {

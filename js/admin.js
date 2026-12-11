@@ -38,7 +38,8 @@ function adminHtml() {
     <ul class="members">
       ${sorted.map((m) => `
       <li class="${m.role === "attente" ? "pending" : ""}">
-        <div><b>${escapeHtml(m.display_name || "?")}</b><br><span class="muted small">${escapeHtml(m.email || "")}</span></div>
+        <div><b>${escapeHtml(m.display_name || "?")}</b><br><span class="muted small">pseudo : ${escapeHtml(loginPseudo(m))}</span></div>
+        ${m.id === state.user.id ? "" : `<button type="button" class="icon-btn small" data-reset="${m.id}" aria-label="Nouveau mot de passe pour ${escapeHtml(m.display_name)}" title="Nouveau mot de passe">🔑</button>`}
         <select data-member="${m.id}" ${m.id === state.user.id ? "disabled" : ""} aria-label="Rôle de ${escapeHtml(m.display_name)}">
           ${Object.entries(ROLES).map(([r, l]) => `<option value="${r}" ${m.role === r ? "selected" : ""}>${l}</option>`).join("")}
         </select>
@@ -99,6 +100,19 @@ function setupAdmin() {
     page.querySelector(`[data-member="${id}"]`)?.closest("li")?.classList.toggle("pending", role === "attente");
   });
   page.addEventListener("click", async (e) => {
+    const reset = e.target.closest("[data-reset]");
+    if (reset) {
+      const m = members.find((x) => x.id === reset.dataset.reset);
+      const pw = prompt(`Nouveau mot de passe pour ${m?.display_name} (6 caractères minimum) :`);
+      if (!pw) return;
+      if (pw.length < 6) {
+        toast("6 caractères minimum.");
+        return;
+      }
+      const { error } = await sb.rpc("admin_reset_password", { target: reset.dataset.reset, new_password: pw });
+      toast(error ? `❌ ${dbError(error)}` : `Mot de passe changé : donne-le à ${m?.display_name}.`);
+      return;
+    }
     const ren = e.target.closest("[data-cat-rename]");
     const del = e.target.closest("[data-cat-delete]");
     const cat = state.categories.find((c) => String(c.id) === (ren?.dataset.catRename || del?.dataset.catDelete));

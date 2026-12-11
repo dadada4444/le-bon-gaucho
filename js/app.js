@@ -18,19 +18,30 @@ function setAuthMode(mode) {
   authMode = mode;
   document.querySelectorAll("[data-auth-tab]").forEach((t) => t.classList.toggle("active", t.dataset.authTab === mode));
   const form = $("auth-form");
-  form.querySelector(".signup-only").hidden = mode !== "signup";
+  form.querySelectorAll(".signup-only").forEach((el) => (el.hidden = mode !== "signup"));
   form.password.autocomplete = mode === "signup" ? "new-password" : "current-password";
   form.querySelector("button[type=submit]").textContent = mode === "signup" ? "Créer mon compte" : "Se connecter";
   form.querySelector(".form-msg").textContent = "";
 }
 
+/**
+ * Pas d'e-mail : Supabase a besoin d'un identifiant au format e-mail, on en fabrique un
+ * à partir du pseudo (jamais affiché, aucun mail n'est envoyé). « Léa » → lea@lebongaucho.fr
+ */
+const LOGIN_DOMAIN = "lebongaucho.fr";
+function pseudoSlug(pseudo) {
+  return plain(pseudo).replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+const loginOf = (pseudo) => `${pseudoSlug(pseudo)}@${LOGIN_DOMAIN}`;
+
 function authError(error) {
   const m = error?.message || "";
-  if (/Invalid login credentials/i.test(m)) return "E-mail ou mot de passe incorrect.";
-  if (/already registered|already exists/i.test(m)) return "Ce compte existe déjà : connecte-toi.";
-  if (/Email not confirmed/i.test(m)) return "Confirme d'abord ton e-mail (regarde tes mails).";
+  if (/Invalid login credentials/i.test(m)) return "Pseudo ou mot de passe incorrect.";
+  if (/already registered|already exists/i.test(m)) return "Ce pseudo est déjà pris : choisis-en un autre (ou connecte-toi si c'est le tien).";
+  if (/Email not confirmed/i.test(m)) return "Compte pas encore activé : l'admin doit désactiver « Confirm email » dans Supabase.";
   if (/Password should be|weak/i.test(m)) return "Mot de passe trop faible (6 caractères minimum).";
   if (/rate limit/i.test(m)) return "Trop d'essais : réessaie dans quelques minutes.";
+  if (/invalid.*email|email.*invalid/i.test(m)) return "Ce pseudo n'est pas accepté : utilise des lettres et des chiffres.";
   if (/fetch|network/i.test(m)) return "Pas de connexion internet.";
   return m || "Erreur de connexion.";
 }
@@ -39,10 +50,19 @@ async function submitAuth(e) {
   e.preventDefault();
   const form = $("auth-form");
   const msg = form.querySelector(".form-msg");
-  const email = form.email.value.trim();
+  const pseudo = form.pseudo.value.trim().replace(/\s+/g, " ");
   const password = form.password.value;
-  if (!email || password.length < 6) {
-    msg.textContent = "E-mail et mot de passe (6 caractères minimum) obligatoires.";
+  const slug = pseudoSlug(pseudo);
+  if (slug.length < 2 || slug.length > 30) {
+    msg.textContent = "Pseudo de 2 à 30 lettres ou chiffres.";
+    return;
+  }
+  if (password.length < 6) {
+    msg.textContent = "Mot de passe : 6 caractères minimum.";
+    return;
+  }
+  if (authMode === "signup" && password !== form.password2.value) {
+    msg.textContent = "Les deux mots de passe sont différents.";
     return;
   }
   const btn = form.querySelector("button[type=submit]");
@@ -50,24 +70,15 @@ async function submitAuth(e) {
   msg.textContent = "…";
   try {
     if (authMode === "signup") {
-      const name = form.name.value.trim();
-      if (!name) {
-        msg.textContent = "Indique ton prénom ou pseudo.";
-        return;
-      }
-      const { data, error } = await sb.auth.signUp({ email, password, options: { data: { display_name: name } } });
+      const { data, error } = await sb.auth.signUp({ email: loginOf(pseudo), password, options: { data: { display_name: pseudo } } });
       if (error) throw error;
-      if (!data.session) {
-        msg.textContent = "📧 Compte créé : clique sur le lien reçu par e-mail, puis connecte-toi.";
-        setAuthMode("login");
-        form.querySelector(".form-msg").textContent = "📧 Compte créé : clique sur le lien reçu par e-mail, puis connecte-toi.";
-        return;
-      }
+      if (!data.session) throw new Error("Email not confirmed");
     } else {
-      const { error } = await sb.auth.signInWithPassword({ email, password });
+      const { error } = await sb.auth.signInWithPassword({ email: loginOf(pseudo), password });
       if (error) throw error;
     }
     form.password.value = "";
+    form.password2.value = "";
     await route();
   } catch (err) {
     msg.textContent = `❌ ${authError(err)}`;
@@ -145,27 +156,44 @@ async function route() {
 
 // ---------- Mon compte ----------
 
+const loginPseudo = (p) => String(p?.email || "").split("@")[0];
+
 function openMe() {
   const d = $("me-dialog");
   const f = d.querySelector("form");
   f.name.value = state.profile?.display_name || "";
-  $("me-info").textContent = `${state.profile?.email || ""} · ${ROLES[state.profile?.role] || ""}`;
+  f.password.value = "";
+  $("me-info").textContent = `Pseudo de connexion : ${loginPseudo(state.profile)} · ${ROLES[state.profile?.role] || ""}`;
   f.querySelector(".form-msg").textContent = "";
   d.showModal();
 }
 
 async function saveMe() {
   const f = $("me-dialog").querySelector("form");
+  const msg = f.querySelector(".form-msg");
   const name = f.name.value.trim();
-  if (!name) return;
-  const { error } = await sb.rpc("set_display_name", { new_name: name });
-  if (error) {
-    f.querySelector(".form-msg").textContent = `❌ ${dbError(error)}`;
+  const password = f.password.value;
+  if (password && password.length < 6) {
+    msg.textContent = "Mot de passe : 6 caractères minimum.";
     return;
   }
-  state.profile.display_name = name;
+  if (name && name !== state.profile.display_name) {
+    const { error } = await sb.rpc("set_display_name", { new_name: name });
+    if (error) {
+      msg.textContent = `❌ ${dbError(error)}`;
+      return;
+    }
+    state.profile.display_name = name;
+  }
+  if (password) {
+    const { error } = await sb.auth.updateUser({ password });
+    if (error) {
+      msg.textContent = `❌ ${authError(error)}`;
+      return;
+    }
+  }
   $("me-dialog").close();
-  toast("Nom enregistré.");
+  toast(password ? "Enregistré (nouveau mot de passe actif)." : "Enregistré.");
 }
 
 // ---------- Démarrage ----------

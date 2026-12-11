@@ -6,7 +6,7 @@ Appli web (installable sur Android) pour garder les articles, vidéos YouTube, p
 https://dadada4444.github.io/le-bon-gaucho/
 
 ## Fonctionnement
-- **Comptes** : chacun crée son compte (e-mail + mot de passe). Le premier compte créé est **admin**.
+- **Comptes** : pseudo + mot de passe, sans e-mail (en interne, « Léa » devient l'identifiant lea@lebongaucho.fr, jamais utilisé pour envoyer un mail). Le premier compte créé est **admin** ; il peut redonner un mot de passe à un membre (🔑).
   Les suivants sont « en attente » jusqu'à ce que l'admin leur donne un rôle (lecteur ou publieur).
 - **Ajouter** (publieurs) : un lien, une vidéo, une image ou un texte → l'IA propose le type, le titre,
   la description et 1 à 3 catégories → on corrige → on publie. Les nouvelles catégories restent disponibles.
@@ -17,7 +17,7 @@ https://dadada4444.github.io/le-bon-gaucho/
 - Seul l'admin modifie ou supprime un post.
 
 ## Installation côté Supabase (une seule fois)
-1. **SQL Editor** → coller `supabase/schema.sql` → Run.
+1. **SQL Editor** → coller `supabase/schema.sql` → Run (puis `supabase/002_mot_de_passe_admin.sql` si la base a été créée avant).
 2. **Authentication → Sign In / Providers → Email** : désactiver « Confirm email ».
 3. **Edge Functions** → « Deploy a new function » → « Via Editor » → nom `analyze` →
    coller `supabase/functions/analyze/index.ts` → Deploy. Dans ses réglages, désactiver
