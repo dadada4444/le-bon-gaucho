@@ -1,0 +1,359 @@
+// ============================================================
+// Le Bon Gaucho : fonction serveur « analyze » (Supabase Edge Function)
+// Reçoit un lien, un texte et/ou un fichier déjà envoyé dans le stockage,
+// demande à Gemini une description + des catégories, et renvoie la proposition.
+// La clé Gemini est un secret Supabase (GEMINI_API_KEY) : elle n'est jamais dans l'appli.
+// ============================================================
+
+import { encodeBase64 } from "jsr:@std/encoding@1/base64";
+
+const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
+const GEMINI_KEY = Deno.env.get("GEMINI_API_KEY") ?? "";
+const GEMINI = "https://generativelanguage.googleapis.com";
+const MODELS = ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-flash-latest"];
+const INLINE_MAX = 14 * 1024 * 1024; // au-delà, envoi par l'API Fichiers de Gemini
+const UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36";
+
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json" } });
+
+class HttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+// ---------- Qui appelle ? (on réutilise le jeton de la personne connectée) ----------
+async function caller(req: Request) {
+  const auth = req.headers.get("authorization") ?? "";
+  const apikey = req.headers.get("apikey") ?? Deno.env.get("SUPABASE_ANON_KEY") ?? "";
+  if (!auth.startsWith("Bearer ")) throw new HttpError(401, "Connecte-toi d'abord.");
+  const headers = { Authorization: auth, apikey };
+  const u = await fetch(`${SUPABASE_URL}/auth/v1/user`, { headers });
+  if (!u.ok) throw new HttpError(401, "Session expirée : reconnecte-toi.");
+  const user = await u.json();
+  const p = await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${user.id}&select=role`, { headers });
+  const role = (await p.json().catch(() => []))?.[0]?.role;
+  if (role !== "publieur" && role !== "admin") throw new HttpError(403, "Tu n'as pas (encore) le droit de publier.");
+  return { headers };
+}
+
+// ---------- Lecture d'une page web ----------
+function decodeEntities(s: string) {
+  return s
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+    .replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+    .replace(/&nbsp;/g, " ").replace(/&amp;/g, "&");
+}
+
+function meta(html: string, key: string) {
+  const re = new RegExp(`<meta[^>]+(?:property|name)=["']${key}["'][^>]*>`, "i");
+  const tag = html.match(re)?.[0];
+  const m = tag?.match(/content="([^"]*)"|content='([^']*)'/i);
+  const c = m?.[1] ?? m?.[2];
+  return c ? decodeEntities(c).trim() : "";
+}
+
+// Instagram : la page « embed » publique donne souvent la légende et l'image, sans connexion
+async function readInstagram(url: string) {
+  const m = url.match(/instagram\.com\/(?:[\w.]+\/)?(p|reel|reels|tv)\/([\w-]+)/i);
+  if (!m) return null;
+  try {
+    const res = await fetch(`https://www.instagram.com/${m[1] === "reels" ? "reel" : m[1]}/${m[2]}/embed/captioned/`, {
+      headers: { "User-Agent": UA, "Accept-Language": "fr-FR,fr;q=0.9" },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return null;
+    const html = await res.text();
+    const capHtml = html.match(/<div class="Caption"[^>]*>([\s\S]*?)<div class="CaptionComments"/i)?.[1]
+      ?? html.match(/<div class="Caption"[^>]*>([\s\S]*?)<\/div>/i)?.[1] ?? "";
+    const caption = decodeEntities(capHtml.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, " ")).replace(/[ \t]+/g, " ").trim();
+    const author = html.match(/class="UsernameText"[^>]*>([^<]+)/i)?.[1]?.trim() ?? "";
+    const image = decodeEntities(html.match(/class="EmbeddedMediaImage"[^>]*src="([^"]+)"/i)?.[1] ?? "");
+    return caption || image ? { caption, author, image } : null;
+  } catch {
+    return null;
+  }
+}
+
+function pageText(html: string) {
+  const body = html
+    .replace(/<(script|style|noscript|svg|nav|footer|header|form)[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<br\s*\/?>|<\/p>|<\/h\d>|<\/li>/gi, "\n")
+    .replace(/<[^>]+>/g, " ");
+  return decodeEntities(body).replace(/[ \t]+/g, " ").replace(/\n\s*\n+/g, "\n").trim().slice(0, 25000);
+}
+
+async function readPage(url: string) {
+  try {
+    const res = await fetch(url, {
+      headers: { "User-Agent": UA, "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.6" },
+      redirect: "follow",
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!res.ok) return null;
+    const type = res.headers.get("content-type") ?? "";
+    if (type.startsWith("image/")) return { isImage: true as const, type };
+    if (!type.includes("html")) return null;
+    const html = (await res.text()).slice(0, 2_000_000);
+    return {
+      title: meta(html, "og:title") || decodeEntities(html.match(/<title[^>]*>([^<]*)/i)?.[1] ?? "").trim(),
+      description: meta(html, "og:description") || meta(html, "description"),
+      image: meta(html, "og:image") || meta(html, "twitter:image"),
+      siteName: meta(html, "og:site_name"),
+      ogType: meta(html, "og:type"),
+      text: pageText(html),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function youtubeId(url: string) {
+  const m = url.match(/(?:youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|live\/|embed\/)|youtu\.be\/)([\w-]{11})/i);
+  return m?.[1] ?? null;
+}
+
+function hostOf(url: string) {
+  try {
+    return new URL(url).hostname.replace(/^www\.|^m\./, "");
+  } catch {
+    return "";
+  }
+}
+
+// ---------- Fichiers ----------
+async function downloadMedia(path: string, headers: Record<string, string>) {
+  const res = await fetch(`${SUPABASE_URL}/storage/v1/object/authenticated/media/${path.split("/").map(encodeURIComponent).join("/")}`, { headers });
+  if (!res.ok) throw new HttpError(400, "Fichier introuvable dans le stockage.");
+  return { bytes: new Uint8Array(await res.arrayBuffer()), type: res.headers.get("content-type") ?? "application/octet-stream" };
+}
+
+// Copie de la vignette dans notre stockage (les liens d'images d'Instagram expirent)
+async function storeThumb(imageUrl: string, headers: Record<string, string>) {
+  try {
+    const res = await fetch(imageUrl, { headers: { "User-Agent": UA }, signal: AbortSignal.timeout(10000) });
+    const type = res.headers.get("content-type") ?? "";
+    if (!res.ok || !type.startsWith("image/")) return null;
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.length > 3 * 1024 * 1024) return null;
+    const ext = type.includes("png") ? "png" : type.includes("webp") ? "webp" : "jpg";
+    const path = `thumbs/${crypto.randomUUID()}.${ext}`;
+    const up = await fetch(`${SUPABASE_URL}/storage/v1/object/media/${path}`, {
+      method: "POST",
+      headers: { ...headers, "Content-Type": type },
+      body: bytes,
+    });
+    return up.ok ? path : null;
+  } catch {
+    return null;
+  }
+}
+
+async function uploadToGemini(bytes: Uint8Array, mime: string) {
+  const start = await fetch(`${GEMINI}/upload/v1beta/files`, {
+    method: "POST",
+    headers: {
+      "x-goog-api-key": GEMINI_KEY,
+      "X-Goog-Upload-Protocol": "resumable",
+      "X-Goog-Upload-Command": "start",
+      "X-Goog-Upload-Header-Content-Length": String(bytes.length),
+      "X-Goog-Upload-Header-Content-Type": mime,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ file: { display_name: "bon-gaucho" } }),
+  });
+  const uploadUrl = start.headers.get("x-goog-upload-url");
+  if (!start.ok || !uploadUrl) throw new HttpError(502, `Envoi du fichier à l'IA impossible (${start.status}).`);
+  const up = await fetch(uploadUrl, {
+    method: "POST",
+    headers: { "X-Goog-Upload-Offset": "0", "X-Goog-Upload-Command": "upload, finalize" },
+    body: bytes,
+  });
+  let file = (await up.json().catch(() => ({})))?.file;
+  if (!file?.uri) throw new HttpError(502, "Envoi du fichier à l'IA impossible.");
+  for (let i = 0; i < 40 && file.state === "PROCESSING"; i++) {
+    await new Promise((r) => setTimeout(r, 2500));
+    file = await (await fetch(`${GEMINI}/v1beta/${file.name}`, { headers: { "x-goog-api-key": GEMINI_KEY } })).json();
+  }
+  if (file.state !== "ACTIVE") throw new HttpError(502, "L'IA n'a pas pu lire la vidéo.");
+  return { file_data: { mime_type: mime, file_uri: file.uri } };
+}
+
+async function mediaPart(bytes: Uint8Array, mime: string) {
+  if (bytes.length <= INLINE_MAX) return { inline_data: { mime_type: mime, data: encodeBase64(bytes) } };
+  return uploadToGemini(bytes, mime);
+}
+
+// ---------- Gemini ----------
+function prompt(ctx: string, categories: string[]) {
+  return `Tu aides un groupe d'amis à archiver des contenus (articles, vidéos, images, posts Instagram) pour les retrouver lors de débats.
+${ctx}
+
+Réponds UNIQUEMENT avec un objet JSON (sans texte autour) :
+{
+  "kind": "article" | "video" | "image" | "texte",
+  "title": "titre court et clair, en français (max 100 caractères)",
+  "description": "…",
+  "categories": ["1 à 3 catégories prises dans la liste"],
+  "new_categories": ["0 ou 1 nouvelle catégorie, seulement si aucune de la liste ne convient"]
+}
+Règles pour "description" (en français) :
+- article : un descriptif de 3 à 6 phrases : de quoi ça parle, la thèse, les arguments et chiffres clés, la source.
+- video : une description du CONTENU : ce qui est dit et montré, les arguments, exemples et chiffres avancés, qui parle (4 à 8 phrases).
+- image : une description de l'image : ce qu'on voit, le texte écrit dessus, le message (2 à 5 phrases).
+- Si le contenu n'est pas accessible (page de connexion, contenu vide), décris seulement ce qui est connu et commence par « ⚠️ Contenu non lisible : ».
+- N'invente rien. Reste factuel, sans donner ton avis.
+Catégories existantes : ${categories.join(", ") || "(aucune)"}.`;
+}
+
+function parseJson(text: string) {
+  const s = text.indexOf("{");
+  const e = text.lastIndexOf("}");
+  if (s < 0 || e <= s) throw new HttpError(502, "Réponse de l'IA illisible.");
+  return JSON.parse(text.slice(s, e + 1));
+}
+
+async function askGemini(parts: unknown[], withUrlTool: boolean) {
+  if (!GEMINI_KEY) throw new HttpError(500, "Clé Gemini absente : ajoute le secret GEMINI_API_KEY dans Supabase.");
+  const body: Record<string, unknown> = {
+    contents: [{ role: "user", parts }],
+    generationConfig: { temperature: 0.2 },
+  };
+  if (withUrlTool) body.tools = [{ url_context: {} }];
+  let last = 0;
+  let lastMsg = "";
+  for (const model of MODELS) {
+    const res = await fetch(`${GEMINI}/v1beta/models/${model}:generateContent`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      const text = (data.candidates?.[0]?.content?.parts ?? []).map((p: { text?: string }) => p.text ?? "").join("");
+      return parseJson(text);
+    }
+    last = res.status;
+    lastMsg = data?.error?.message ?? "";
+    // modèle inconnu / surchargé / quota de ce modèle épuisé → modèle suivant
+    if (!(res.status === 404 || res.status === 429 || res.status >= 500 || (res.status === 400 && /model|tool/i.test(lastMsg)))) break;
+  }
+  if (last === 429) throw new HttpError(429, "Quota gratuit de l'IA épuisé pour le moment : réessaie plus tard, ou écris la description toi-même.");
+  if (last === 400 && /API key/i.test(lastMsg)) throw new HttpError(500, "Clé Gemini refusée : vérifie le secret GEMINI_API_KEY.");
+  throw new HttpError(502, `Erreur de l'IA (${last}) ${lastMsg}`.trim());
+}
+
+// ---------- Point d'entrée ----------
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+  if (req.method !== "POST") return json({ error: "POST attendu." }, 405);
+  try {
+    const { headers } = await caller(req);
+    const input = await req.json().catch(() => ({}));
+    const url = typeof input.url === "string" ? input.url.trim().slice(0, 2000) : "";
+    const text = typeof input.text === "string" ? input.text.trim().slice(0, 8000) : "";
+    const mediaPath = typeof input.media_path === "string" ? input.media_path : "";
+    const categories: string[] = Array.isArray(input.categories) ? input.categories.filter((c: unknown) => typeof c === "string").slice(0, 200) : [];
+    if (!url && !text && !mediaPath) throw new HttpError(400, "Donne un lien, un texte ou un fichier.");
+
+    const out: Record<string, unknown> = { source: url ? hostOf(url) : "" };
+    const parts: unknown[] = [];
+    const ctx: string[] = [];
+    let withUrlTool = false;
+
+    if (mediaPath) {
+      const { bytes, type } = await downloadMedia(mediaPath, headers);
+      parts.push(await mediaPart(bytes, type));
+      ctx.push(type.startsWith("video/") ? "Une VIDÉO est jointe : regarde-la et écoute-la." : "Une IMAGE (capture d'écran ou photo) est jointe.");
+    }
+
+    if (url) {
+      const yt = youtubeId(url);
+      if (yt) {
+        parts.push({ file_data: { file_uri: `https://www.youtube.com/watch?v=${yt}` } });
+        out.thumbnail_url = `https://i.ytimg.com/vi/${yt}/hqdefault.jpg`;
+        out.kind = "video";
+        ctx.push(`Lien YouTube : ${url} (la vidéo est jointe).`);
+        const o = await fetch(`https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(url)}`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+        if (o?.title) ctx.push(`Titre YouTube : ${o.title} — chaîne : ${o.author_name ?? "?"}`);
+      } else {
+        const page = await readPage(url);
+        if (page && "isImage" in page) {
+          out.kind = "image";
+          out.thumbnail_url = url;
+          ctx.push(`Lien direct vers une image : ${url}`);
+          withUrlTool = true;
+        } else if (page) {
+          if (page.image) {
+            const thumb = await storeThumb(page.image, headers);
+            if (thumb) out.thumb_path = thumb;
+            else out.thumbnail_url = page.image;
+          }
+          const isInsta = /instagram\.com|facebook\.com|tiktok\.com/.test(out.source as string);
+          ctx.push(`Lien : ${url}`);
+          if (page.siteName) ctx.push(`Site : ${page.siteName}`);
+          if (page.title) ctx.push(`Titre de la page : ${page.title}`);
+          if (page.description) ctx.push(`Résumé fourni par la page : ${page.description}`);
+          if (page.ogType) ctx.push(`Type annoncé : ${page.ogType}`);
+          if (!isInsta && page.text.length > 300) ctx.push(`Texte de la page (extrait) :\n${page.text}`);
+          const ig = /instagram\.com/.test(out.source as string) ? await readInstagram(url) : null;
+          if (ig) {
+            if (ig.author) ctx.push(`Compte Instagram : @${ig.author}`);
+            if (ig.caption) ctx.push(`Légende du post Instagram :\n${ig.caption.slice(0, 6000)}`);
+            if (ig.image && !out.thumb_path) {
+              const thumb = await storeThumb(ig.image, headers);
+              if (thumb) out.thumb_path = thumb;
+            }
+            if (ig.image && !mediaPath) {
+              // l'IA regarde aussi l'image du post (ou la couverture de la vidéo)
+              const img = await fetch(ig.image, { headers: { "User-Agent": UA } }).catch(() => null);
+              const type = img?.headers.get("content-type") ?? "";
+              if (img?.ok && type.startsWith("image/")) {
+                const bytes = new Uint8Array(await img.arrayBuffer());
+                if (bytes.length < 5 * 1024 * 1024) {
+                  parts.push({ inline_data: { mime_type: type, data: encodeBase64(bytes) } });
+                  ctx.push("L'image du post (ou la couverture de la vidéo) est jointe.");
+                }
+              }
+            }
+          }
+          if (isInsta && !mediaPath) {
+            out.warning = ig?.caption
+              ? "L'IA a lu la légende et l'image du post, pas la vidéo. Pour résumer la vidéo elle-même : Partager → Télécharger dans Instagram, puis partage la vidéo vers Le Bon Gaucho."
+              : "Instagram ne laisse pas lire ce post : partage plutôt la vidéo (Partager → Télécharger, puis vers Le Bon Gaucho), une capture, ou colle la légende.";
+          }
+        } else {
+          ctx.push(`Lien : ${url} (page illisible depuis le serveur : utilise l'outil de lecture d'URL).`);
+          withUrlTool = true;
+        }
+      }
+    }
+
+    if (text) ctx.push(`Texte / légende fourni par l'utilisateur :\n${text}`);
+    parts.unshift({ text: prompt(ctx.join("\n"), categories) });
+
+    const ai = await askGemini(parts, withUrlTool);
+    const kinds = ["article", "video", "image", "texte"];
+    return json({
+      ...out,
+      kind: kinds.includes(ai.kind) ? (out.kind === "video" ? "video" : ai.kind) : (out.kind ?? "article"),
+      title: String(ai.title ?? "").slice(0, 200),
+      description: String(ai.description ?? ""),
+      categories: (Array.isArray(ai.categories) ? ai.categories : []).map(String).slice(0, 3),
+      new_categories: (Array.isArray(ai.new_categories) ? ai.new_categories : []).map(String).slice(0, 1),
+    });
+  } catch (err) {
+    const status = err instanceof HttpError ? err.status : 500;
+    return json({ error: err instanceof Error ? err.message : String(err) }, status);
+  }
+});

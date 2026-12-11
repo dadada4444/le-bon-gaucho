@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Le Bon Gaucho</title>
+  <meta name="description" content="Articles, vidéos et posts à retrouver pendant les débats." />
+  <meta name="theme-color" content="#b3122e" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" href="img/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="img/icon-192.png" />
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+  <!-- Connexion -->
+  <main id="auth-screen" class="auth" hidden>
+    <div class="auth-card">
+      <img src="img/icon.svg" alt="" class="auth-logo" width="72" height="72" />
+      <h1>Le Bon Gaucho</h1>
+      <p class="muted">Les articles, vidéos et posts à ressortir pendant les débats.</p>
+      <div class="tabs" role="tablist">
+        <button type="button" class="tab active" data-auth-tab="login">Connexion</button>
+        <button type="button" class="tab" data-auth-tab="signup">Créer un compte</button>
+      </div>
+      <form id="auth-form" novalidate>
+        <label class="signup-only" hidden>Prénom / pseudo <input name="name" autocomplete="nickname" maxlength="40" /></label>
+        <label>E-mail <input name="email" type="email" autocomplete="email" required /></label>
+        <label>Mot de passe <input name="password" type="password" autocomplete="current-password" minlength="6" required /></label>
+        <button class="btn primary wide" type="submit">Se connecter</button>
+        <p class="form-msg" role="status"></p>
+      </form>
+    </div>
+  </main>
+
+  <!-- Compte en attente -->
+  <main id="wait-screen" class="auth" hidden>
+    <div class="auth-card">
+      <img src="img/icon.svg" alt="" class="auth-logo" width="72" height="72" />
+      <h1>Presque !</h1>
+      <p>Ton compte est créé. L'admin doit maintenant te donner l'accès.</p>
+      <p class="muted">Préviens-le, puis touche « Vérifier ».</p>
+      <button type="button" class="btn primary wide" id="wait-check">Vérifier</button>
+      <button type="button" class="btn ghost wide" data-logout>Se déconnecter</button>
+    </div>
+  </main>
+
+  <!-- Appli -->
+  <div id="app" hidden>
+    <header class="topbar">
+      <a href="#news" class="brand"><img src="img/icon.svg" alt="" width="30" height="30" /> <span>Le Bon Gaucho</span></a>
+      <button type="button" class="icon-btn" id="me-btn" aria-label="Mon compte">👤</button>
+    </header>
+
+    <nav class="nav">
+      <a href="#news" data-route="news">📰 News</a>
+      <a href="#ajouter" data-route="ajouter" class="publish-only" hidden>＋ Ajouter</a>
+      <a href="#admin" data-route="admin" class="admin-only" hidden>⚙️ Admin <span class="badge" id="pending-badge" hidden></span></a>
+    </nav>
+
+    <main class="page" id="page-news" hidden></main>
+    <main class="page" id="page-ajouter" hidden></main>
+    <main class="page" id="page-admin" hidden></main>
+  </div>
+
+  <dialog id="me-dialog" class="sheet">
+    <form method="dialog">
+      <h2>Mon compte</h2>
+      <p class="muted" id="me-info"></p>
+      <label>Nom affiché <input name="name" maxlength="40" autocomplete="nickname" /></label>
+      <p class="form-msg" role="status"></p>
+      <div class="actions">
+        <button type="button" class="btn ghost" data-logout>Se déconnecter</button>
+        <button type="button" class="btn ghost" value="close" data-close>Fermer</button>
+        <button type="button" class="btn primary" id="me-save">Enregistrer</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+
+  <script src="js/vendor/supabase.js"></script>
+  <script src="js/config.js"></script>
+  <script src="js/util.js"></script>
+  <script src="js/db.js"></script>
+  <script src="js/news.js"></script>
+  <script src="js/add.js"></script>
+  <script src="js/admin.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
