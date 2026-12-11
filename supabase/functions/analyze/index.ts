@@ -85,6 +85,65 @@ async function readInstagram(url: string) {
   }
 }
 
+// Instagram via Apify (secret APIFY_TOKEN) : légende + toutes les photos du carrousel + vidéo des reels,
+// avec juste le lien. Sans le secret, on garde l'ancienne méthode (captures).
+const APIFY_TOKEN = Deno.env.get("APIFY_TOKEN") ?? "";
+const isInstaPost = (url: string) => /instagram\.com\/(?:[\w.]+\/)?(p|reel|reels|tv)\/[\w-]+/i.test(url);
+
+type InstaPost = { caption: string; author: string; images: string[]; videos: string[]; isVideo: boolean };
+
+async function apifyRun(url: string, resultsType: string) {
+  const res = await fetch("https://api.apify.com/v2/actors/apify~instagram-scraper/run-sync-get-dataset-items?timeout=90&format=json", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${APIFY_TOKEN}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ directUrls: [url], resultsType, resultsLimit: 1, addParentData: false }),
+    signal: AbortSignal.timeout(100000),
+  });
+  if (res.status === 402) throw new HttpError(402, "Crédit Apify du mois épuisé : utilise une capture ou un enregistrement d'écran en attendant le mois prochain.");
+  if (!res.ok) return null;
+  const items = await res.json().catch(() => null);
+  return Array.isArray(items) ? items.find((it) => it && !it.error && (it.caption || it.displayUrl || it.videoUrl)) ?? null : null;
+}
+
+async function readApify(url: string): Promise<InstaPost | null> {
+  if (!APIFY_TOKEN) return null;
+  try {
+    const it = (await apifyRun(url, "details")) ?? (await apifyRun(url, "posts"));
+    if (!it) return null;
+    const images: string[] = [];
+    const videos: string[] = [];
+    const addImg = (u: unknown) => typeof u === "string" && u.startsWith("http") && !images.includes(u) && images.push(u);
+    const addVid = (u: unknown) => typeof u === "string" && u.startsWith("http") && !videos.includes(u) && videos.push(u);
+    // carrousel : chaque élément, dans l'ordre
+    for (const c of Array.isArray(it.childPosts) ? it.childPosts : []) (c?.videoUrl ? addVid(c.videoUrl) : addImg(c?.displayUrl));
+    for (const u of [...(it.images ?? []), ...(it.carouselImages ?? [])]) addImg(u);
+    if (it.videoUrl) addVid(it.videoUrl);
+    if (!images.length && it.displayUrl) addImg(it.displayUrl);
+    return {
+      caption: String(it.caption ?? "").slice(0, 6000),
+      author: String(it.ownerUsername ?? ""),
+      images: images.slice(0, 20),
+      videos: videos.slice(0, 3),
+      isVideo: it.type === "Video" || !!it.videoUrl,
+    };
+  } catch (e) {
+    if (e instanceof HttpError) throw e;
+    return null;
+  }
+}
+
+async function fetchRemote(url: string, maxBytes: number) {
+  try {
+    const res = await fetch(url, { headers: { "User-Agent": UA }, signal: AbortSignal.timeout(30000) });
+    const type = (res.headers.get("content-type") ?? "").split(";")[0];
+    if (!res.ok || !(type.startsWith("image/") || type.startsWith("video/"))) return null;
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    return bytes.length <= maxBytes ? { bytes, type } : null;
+  } catch {
+    return null;
+  }
+}
+
 function pageText(html: string) {
   const body = html
     .replace(/<(script|style|noscript|svg|nav|footer|header|form)[\s\S]*?<\/\1>/gi, " ")
@@ -269,6 +328,7 @@ Deno.serve(async (req) => {
     const parts: unknown[] = [];
     const ctx: string[] = [];
     let withUrlTool = false;
+    let insta: InstaPost | null = null;
 
     if (mediaPaths.length) {
       let inlineTotal = 0;
@@ -300,6 +360,37 @@ Deno.serve(async (req) => {
         ctx.push(`Lien YouTube : ${url} (la vidéo est jointe).`);
         const o = await fetch(`https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(url)}`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
         if (o?.title) ctx.push(`Titre YouTube : ${o.title} — chaîne : ${o.author_name ?? "?"}`);
+      } else if (!mediaPaths.length && isInstaPost(url) && (insta = await readApify(url))) {
+        // Instagram lu par Apify : légende + photos / vidéo, sans capture
+        ctx.push(`Lien Instagram : ${url}`);
+        if (insta.author) ctx.push(`Compte Instagram : @${insta.author}`);
+        if (insta.caption) ctx.push(`Légende du post Instagram :\n${insta.caption}`);
+        if (insta.images[0]) {
+          const thumb = await storeThumb(insta.images[0], headers);
+          if (thumb) out.thumb_path = thumb;
+        }
+        let inline = 0;
+        const attach = async (f: { bytes: Uint8Array; type: string } | null) => {
+          if (!f) return 0;
+          if (inline + f.bytes.length <= INLINE_MAX) {
+            inline += f.bytes.length;
+            parts.push({ inline_data: { mime_type: f.type, data: encodeBase64(f.bytes) } });
+          } else parts.push(await uploadToGemini(f.bytes, f.type));
+          return 1;
+        };
+        let gotVideo = 0;
+        for (const v of insta.videos) gotVideo += await attach(await fetchRemote(v, 45 * 1024 * 1024));
+        // photos téléchargées 5 par 5, jointes dans l'ordre
+        let gotImg = 0;
+        for (let i = 0; i < insta.images.length; i += 5) {
+          const batch = await Promise.all(insta.images.slice(i, i + 5).map((u) => fetchRemote(u, 8 * 1024 * 1024)));
+          for (const f of batch) gotImg += await attach(f);
+        }
+        if (gotVideo) ctx.push(gotVideo > 1 ? `${gotVideo} VIDÉOS du post sont jointes : regarde-les et écoute-les.` : "La VIDÉO du post est jointe : regarde-la et écoute-la.");
+        if (gotImg > 1) ctx.push(`${gotImg} IMAGES du post sont jointes, dans l'ordre (carrousel Instagram : lis-les toutes, y compris le texte écrit dessus, et décris l'ensemble).`);
+        else if (gotImg) ctx.push(gotVideo ? "La couverture de la vidéo est jointe." : "L'IMAGE du post est jointe.");
+        if (insta.isVideo || gotVideo) out.kind = "video";
+        if (insta.isVideo && !gotVideo) out.warning = "L'IA a lu la légende et la couverture, mais pas la vidéo (trop lourde ou indisponible).";
       } else {
         const page = await readPage(url);
         if (page && "isImage" in page) {
