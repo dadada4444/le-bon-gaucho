@@ -262,3 +262,9 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
   box-shadow: var(--shadow);
 }
 .help-steps { margin: 6px 0; padding-left: 20px; } .help-steps li { margin: 4px 0; }
+.file-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); gap: 8px; margin-top: 10px; }
+.file-tile { position: relative; aspect-ratio: 1; border-radius: 8px; overflow: hidden; background: #000; }
+.file-tile img, .file-tile video { width: 100%; height: 100%; object-fit: cover; display: block; }
+.tile-num, .tile-badge { position: absolute; left: 4px; top: 4px; background: rgba(0, 0, 0, 0.6); color: #fff; font-size: 0.72rem; border-radius: 6px; padding: 0 5px; }
+.tile-badge { left: auto; right: 4px; top: auto; bottom: 4px; }
+.tile-del { position: absolute; right: 3px; top: 3px; width: 24px; height: 24px; border: 0; border-radius: 50%; background: rgba(0, 0, 0, 0.65); color: #fff; font-size: 0.75rem; cursor: pointer; }

@@ -148,7 +148,7 @@ async function route() {
     await refreshNews();
     if (isAdmin()) loadMembers().catch(() => {});
     if (currentRoute() === "ajouter") renderAdd();
-    if (shared && (add.url || add.file)) runAnalyze();
+    if (shared && (add.url || add.files.length)) runAnalyze();
   } catch (err) {
     $("page-news").innerHTML = `<p class="form-msg">❌ ${escapeHtml(err.message)} <button type="button" class="link-btn" onclick="location.reload()">Réessayer</button></p>`;
   }

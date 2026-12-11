@@ -1,6 +1,6 @@
 // Service worker : appli utilisable hors ligne (coquille) + réception des partages Android.
 // Les données (Supabase) ne sont JAMAIS mises en cache ici.
-const VERSION = "bongaucho-v3";
+const VERSION = "bongaucho-v4";
 const SHARE_CACHE = "bongaucho-share";
 const ASSETS = [
   "./",
@@ -35,19 +35,17 @@ self.addEventListener("activate", (e) => {
 // Partage reçu : on le garde de côté, puis on ouvre la page Ajouter
 async function receiveShare(request) {
   const form = await request.formData();
-  const file = form.get("media");
-  const hasFile = file && typeof file === "object" && file.size > 0;
+  const files = form.getAll("media").filter((f) => f && typeof f === "object" && f.size > 0).slice(0, 10);
   const cache = await caches.open(SHARE_CACHE);
   await cache.put("share/meta", new Response(JSON.stringify({
     title: form.get("title") || "",
     text: form.get("text") || "",
     url: form.get("url") || "",
-    hasFile,
-    fileName: hasFile ? file.name : "",
-    fileType: hasFile ? file.type : "",
+    files: files.map((f) => ({ name: f.name, type: f.type })),
   })));
-  if (hasFile) await cache.put("share/file", new Response(file, { headers: { "Content-Type": file.type } }));
-  else await cache.delete("share/file");
+  for (const [i, f] of files.entries()) {
+    await cache.put(`share/file-${i}`, new Response(f, { headers: { "Content-Type": f.type } }));
+  }
   return Response.redirect("./?share=1#ajouter", 303);
 }
 

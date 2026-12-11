@@ -189,11 +189,6 @@ async function uploadToGemini(bytes: Uint8Array, mime: string) {
   return { file_data: { mime_type: mime, file_uri: file.uri } };
 }
 
-async function mediaPart(bytes: Uint8Array, mime: string) {
-  if (bytes.length <= INLINE_MAX) return { inline_data: { mime_type: mime, data: encodeBase64(bytes) } };
-  return uploadToGemini(bytes, mime);
-}
-
 // ---------- Gemini ----------
 function prompt(ctx: string, categories: string[]) {
   return `Tu aides un groupe d'amis à archiver des contenus (articles, vidéos, images, posts Instagram) pour les retrouver lors de débats.
@@ -262,7 +257,11 @@ Deno.serve(async (req) => {
     const input = await req.json().catch(() => ({}));
     const url = typeof input.url === "string" ? input.url.trim().slice(0, 2000) : "";
     const text = typeof input.text === "string" ? input.text.trim().slice(0, 8000) : "";
-    const mediaPath = typeof input.media_path === "string" ? input.media_path : "";
+    // un ou plusieurs fichiers (ex. captures d'un carrousel Instagram), 10 au plus
+    const mediaPaths: string[] = (Array.isArray(input.media_paths) ? input.media_paths : [input.media_path])
+      .filter((p: unknown) => typeof p === "string" && p && !p.includes(".."))
+      .slice(0, 10);
+    const mediaPath = mediaPaths[0] ?? "";
     const categories: string[] = Array.isArray(input.categories) ? input.categories.filter((c: unknown) => typeof c === "string").slice(0, 200) : [];
     if (!url && !text && !mediaPath) throw new HttpError(400, "Donne un lien, un texte ou un fichier.");
 
@@ -271,10 +270,25 @@ Deno.serve(async (req) => {
     const ctx: string[] = [];
     let withUrlTool = false;
 
-    if (mediaPath) {
-      const { bytes, type } = await downloadMedia(mediaPath, headers);
-      parts.push(await mediaPart(bytes, type));
-      ctx.push(type.startsWith("video/") ? "Une VIDÉO est jointe : regarde-la et écoute-la." : "Une IMAGE (capture d'écran ou photo) est jointe.");
+    if (mediaPaths.length) {
+      let inlineTotal = 0;
+      let videos = 0;
+      let images = 0;
+      for (const p of mediaPaths) {
+        const { bytes, type } = await downloadMedia(p, headers);
+        // la requête à Gemini doit rester sous ~20 Mo : au-delà, envoi par l'API Fichiers
+        if (inlineTotal + bytes.length <= INLINE_MAX) {
+          inlineTotal += bytes.length;
+          parts.push({ inline_data: { mime_type: type, data: encodeBase64(bytes) } });
+        } else {
+          parts.push(await uploadToGemini(bytes, type));
+        }
+        if (type.startsWith("video/")) videos++;
+        else images++;
+      }
+      if (videos) ctx.push(videos > 1 ? `${videos} VIDÉOS sont jointes : regarde-les et écoute-les.` : "Une VIDÉO est jointe : regarde-la et écoute-la.");
+      if (images > 1) ctx.push(`${images} IMAGES sont jointes, dans l'ordre (captures d'écran d'un même post, ex. carrousel Instagram : lis-les toutes, y compris le texte écrit dessus, et décris l'ensemble).`);
+      else if (images) ctx.push("Une IMAGE (capture d'écran ou photo) est jointe.");
     }
 
     if (url) {

@@ -7,8 +7,7 @@
 const SHARE_CACHE = "bongaucho-share";
 const add = {
   editing: null, // post en cours de modification
-  file: null, // File choisi ou partagé
-  fileUrl: "", // aperçu local
+  files: [], // [{ file, url }] : fichiers choisis ou partagés (aperçu local), 10 au plus
   draft: null, // proposition en cours { kind, title, description, categories:Set, suggested:[], thumbnail_url, thumb_path, media_path }
   busy: false,
   msg: "",
@@ -21,7 +20,11 @@ const IG_HELP = `⚠️ Instagram n'a pas laissé lire ce post. Pour que l'IA r�
   <li>Laisse tourner la vidéo jusqu'au bout, puis arrête l'enregistrement.</li>
   <li>Ici, touche <b>📎 Vidéo / image / capture</b> et choisis l'enregistrement (garde le lien Instagram au-dessus), puis <b>Réanalyser</b>.</li>
 </ol>
-Pour un post photo : une simple capture d'écran suffit.`;
+Pour un post photo ou un carrousel : une capture d'écran par photo, puis choisis-les toutes d'un coup avec 📎 (ou sélectionne-les dans ta galerie → Partager → Le Bon Gaucho).`;
+
+const MAX_FILES = 10;
+const isVideo = (f) => f.type.startsWith("video/");
+const isImage = (f) => f.type.startsWith("image/");
 
 function emptyDraft() {
   return { kind: "article", title: "", description: "", categories: new Set(), suggested: [], thumbnail_url: "", thumb_path: "", media_path: "", source: "" };
@@ -30,12 +33,15 @@ function emptyDraft() {
 function addHtml() {
   const d = add.draft;
   const editing = add.editing;
-  const fileInfo = add.file
-    ? `<div class="file-preview">
-        ${add.file.type.startsWith("image/") ? `<img src="${add.fileUrl}" alt="" />` : add.file.type.startsWith("video/") ? `<video src="${add.fileUrl}" muted playsinline controls preload="metadata"></video>` : ""}
-        <div><b>${escapeHtml(add.file.name || "fichier")}</b><br><span class="muted small">${(add.file.size / 1048576).toFixed(1)} Mo</span>
-        <br><button type="button" class="link-btn" data-act="drop-file">Retirer</button></div>
-      </div>`
+  const fileInfo = add.files.length
+    ? `<div class="file-grid">
+        ${add.files.map((f, i) => `<div class="file-tile">
+          ${isImage(f.file) ? `<img src="${f.url}" alt="" />` : isVideo(f.file) ? `<video src="${f.url}" muted playsinline preload="metadata"></video><span class="tile-badge">🎬</span>` : ""}
+          <span class="tile-num">${i + 1}</span>
+          <button type="button" class="tile-del" data-act="drop-file" data-i="${i}" aria-label="Retirer">✕</button>
+        </div>`).join("")}
+      </div>
+      <p class="muted small">${add.files.length} fichier${add.files.length > 1 ? "s" : ""} · ${(add.files.reduce((s, f) => s + f.file.size, 0) / 1048576).toFixed(1)} Mo · l'IA les lit dans cet ordre</p>`
     : "";
   const cats = d ? [...new Set([...state.categories.map((c) => c.name), ...d.categories])] : [];
   const thumb = d && (d.thumb_path ? state.signed.get(d.thumb_path) : d.media_path && d.kind === "image" ? state.signed.get(d.media_path) : safeUrl(d.thumbnail_url));
@@ -48,10 +54,10 @@ function addHtml() {
       <input type="url" inputmode="url" data-field="url" value="${escapeHtml(add.url || "")}" placeholder="https://…" autocomplete="off" spellcheck="false" />
     </label>
     <div class="file-row">
-      <label class="btn ghost file-btn">📎 Vidéo / image / capture
-        <input type="file" accept="image/*,video/*" data-field="file" hidden />
+      <label class="btn ghost file-btn">📎 ${add.files.length ? "Ajouter d'autres fichiers" : "Vidéo / images / captures"}
+        <input type="file" accept="image/*,video/*" data-field="file" multiple hidden />
       </label>
-      <span class="muted small">Instagram bloque la lecture des liens : pour une vidéo, fais un <b>enregistrement d'écran</b> du reel et ajoute-le ici (ou partage-le vers Le Bon Gaucho), en gardant aussi le lien ci-dessus.</span>
+      <span class="muted small">Instagram bloque la lecture des liens : pour un reel, fais un <b>enregistrement d'écran</b> ; pour un carrousel, une <b>capture par photo</b> (tu peux en choisir plusieurs d'un coup). Garde aussi le lien ci-dessus.</span>
     </div>
     ${fileInfo}
     <label>Légende ou texte <span class="muted">(facultatif)</span>
@@ -98,21 +104,46 @@ function setMsg(m) {
   if (el) el.innerHTML = m;
 }
 
-function resetAdd() {
-  if (add.fileUrl) URL.revokeObjectURL(add.fileUrl);
-  Object.assign(add, { editing: null, file: null, fileUrl: "", draft: null, busy: false, msg: "", url: "", text: "" });
+function clearFiles() {
+  add.files.forEach((f) => URL.revokeObjectURL(f.url));
+  add.files = [];
 }
 
-function setFile(file) {
-  if (add.fileUrl) URL.revokeObjectURL(add.fileUrl);
-  if (file && file.size > CONFIG.MAX_UPLOAD_MB * 1048576) {
-    add.file = null;
-    add.fileUrl = "";
-    setMsg(`❌ Fichier trop lourd (${(file.size / 1048576).toFixed(0)} Mo, maximum ${CONFIG.MAX_UPLOAD_MB} Mo). Pour un enregistrement d'écran, baisse la qualité vidéo dans ses réglages (720p ou moins) ou enregistre un passage plus court.`);
-    return;
+function resetAdd() {
+  clearFiles();
+  Object.assign(add, { editing: null, draft: null, busy: false, msg: "", url: "", text: "" });
+}
+
+/** Ajoute des fichiers (les trop lourds ou en trop sont refusés avec un message) */
+function addFiles(list) {
+  const problems = [];
+  for (const file of list) {
+    if (!isImage(file) && !isVideo(file)) continue;
+    if (add.files.length >= MAX_FILES) {
+      problems.push(`${MAX_FILES} fichiers au maximum.`);
+      break;
+    }
+    if (file.size > CONFIG.MAX_UPLOAD_MB * 1048576) {
+      problems.push(`« ${file.name} » est trop lourd (${(file.size / 1048576).toFixed(0)} Mo, maximum ${CONFIG.MAX_UPLOAD_MB} Mo) : pour un enregistrement d'écran, baisse la qualité vidéo dans ses réglages (720p ou moins) ou enregistre un passage plus court.`);
+      continue;
+    }
+    add.files.push({ file, url: URL.createObjectURL(file) });
   }
-  add.file = file || null;
-  add.fileUrl = file ? URL.createObjectURL(file) : "";
+  // fichiers changés : il faudra les renvoyer à l'IA
+  if (add.draft && !add.editing) {
+    add.draft.uploaded = null;
+    add.draft.media_path = "";
+  }
+  add.msg = problems.length ? `❌ ${problems.map(escapeHtml).join("<br>")}` : "";
+}
+
+function dropFile(i) {
+  const [f] = add.files.splice(i, 1);
+  if (f) URL.revokeObjectURL(f.url);
+  if (add.draft && !add.editing) {
+    add.draft.uploaded = null;
+    add.draft.media_path = "";
+  }
 }
 
 // ---------- Préparation des fichiers ----------
@@ -173,10 +204,41 @@ const extOf = (type, name = "") => (name.match(/\.(\w{2,5})$/)?.[1] || type.spli
 
 // ---------- Actions ----------
 
+/** Envoie les fichiers dans le stockage. La 1re image est gardée (affichage du post) ;
+ *  le reste va dans tmp/ et sera supprimé après l'analyse. */
+async function uploadAll(draft) {
+  const paths = [];
+  const id = crypto.randomUUID();
+  let keptImage = "";
+  let thumb = "";
+  for (const [i, { file, url }] of add.files.entries()) {
+    setMsg(`📤 Envoi ${add.files.length > 1 ? `du fichier ${i + 1}/${add.files.length}` : isVideo(file) ? "de la vidéo" : "de l'image"}…`);
+    if (isVideo(file)) {
+      if (!thumb && !keptImage) {
+        const frame = await videoFrame(url);
+        if (frame) thumb = await uploadFile(`thumbs/${id}.jpg`, frame);
+      }
+      paths.push({ path: await uploadFile(`tmp/${id}-${i}.${extOf(file.type, file.name)}`, file), tmp: true });
+    } else {
+      const img = await shrinkImage(file);
+      const ext = img === file ? extOf(file.type, file.name) : "jpg";
+      if (!keptImage) {
+        keptImage = await uploadFile(`images/${id}.${ext}`, img);
+        paths.push({ path: keptImage, tmp: false });
+      } else {
+        paths.push({ path: await uploadFile(`tmp/${id}-${i}.${ext}`, img), tmp: true });
+      }
+    }
+  }
+  draft.uploaded = paths;
+  draft.media_path = keptImage;
+  if (thumb) draft.thumb_path = thumb;
+}
+
 async function runAnalyze() {
   const url = cleanUrl(add.url || firstUrl(add.text));
   const text = (add.text || "").trim();
-  if (!url && !text && !add.file) {
+  if (!url && !text && !add.files.length) {
     setMsg("Colle un lien, ajoute un fichier ou un texte.");
     return;
   }
@@ -187,32 +249,18 @@ async function runAnalyze() {
   add.busy = true;
   renderAdd();
   const draft = add.draft || emptyDraft();
-  const tmpToRemove = [];
+  let tmpToRemove = [];
   try {
-    let mediaPath = "";
-    if (add.file && !draft.media_path && !draft.tmp_path) {
-      const id = crypto.randomUUID();
-      if (add.file.type.startsWith("video/")) {
-        setMsg("📤 Envoi de la vidéo…");
-        const frame = await videoFrame(add.fileUrl);
-        if (frame) draft.thumb_path = await uploadFile(`thumbs/${id}.jpg`, frame);
-        draft.tmp_path = await uploadFile(`tmp/${id}.${extOf(add.file.type, add.file.name)}`, add.file);
-      } else {
-        setMsg("📤 Envoi de l'image…");
-        const img = await shrinkImage(add.file);
-        draft.media_path = await uploadFile(`images/${id}.${img === add.file ? extOf(add.file.type, add.file.name) : "jpg"}`, img);
-      }
-    }
-    mediaPath = draft.tmp_path || draft.media_path;
-    setMsg(add.file?.type.startsWith("video/") ? "🤖 L'IA regarde la vidéo… (jusqu'à une minute)" : "🤖 L'IA analyse… (quelques secondes)");
-    const r = await analyze({ url, text, media_path: mediaPath });
-    // vidéo analysée : on ne la garde pas (place limitée), la vignette suffit
-    if (draft.tmp_path) {
-      tmpToRemove.push(draft.tmp_path);
-      draft.tmp_path = "";
-    }
+    if (add.files.length && !draft.uploaded) await uploadAll(draft);
+    const paths = (draft.uploaded || []).map((u) => u.path);
+    tmpToRemove = (draft.uploaded || []).filter((u) => u.tmp).map((u) => u.path);
+    const hasVideo = add.files.some((f) => isVideo(f.file));
+    setMsg(hasVideo ? "🤖 L'IA regarde la vidéo… (jusqu'à une minute)" : paths.length > 1 ? `🤖 L'IA lit les ${paths.length} images…` : "🤖 L'IA analyse… (quelques secondes)");
+    const r = await analyze({ url, text, media_path: paths[0] || "", media_paths: paths });
+    // fichiers temporaires analysés : on ne les garde pas (place limitée)
+    draft.uploaded = null;
     const known = state.categories.map((c) => c.name);
-    draft.kind = add.file?.type.startsWith("video/") ? "video" : add.file?.type.startsWith("image/") && !url ? "image" : r.kind || draft.kind;
+    draft.kind = hasVideo ? "video" : add.files.length && !url ? "image" : r.kind || draft.kind;
     draft.title = r.title || draft.title;
     draft.description = r.description || draft.description;
     draft.categories = new Set((r.categories || []).map((c) => known.find((k) => plain(k) === plain(c))).filter(Boolean));
@@ -223,13 +271,13 @@ async function runAnalyze() {
     if (r.thumbnail_url) draft.thumbnail_url = r.thumbnail_url;
     add.draft = draft;
     await signPaths([draft.thumb_path, draft.media_path]);
-    add.msg = r.warning
+    add.msg = r.warning && !(add.files.length && /instagram/.test(r.source || ""))
       ? /instagram/.test(r.source || "") ? IG_HELP : `⚠️ ${escapeHtml(r.warning)}`
       : "Vérifie, corrige si besoin, puis publie.";
   } catch (err) {
-    add.draft = add.draft || null;
+    tmpToRemove = [];
     add.msg = `❌ ${escapeHtml(err.message)}${add.draft ? "" : `<br><button type="button" class="link-btn" data-act="manual">Écrire la description moi-même</button>`}`;
-    if (draft.tmp_path || draft.media_path || draft.thumb_path) add.draft = add.draft || draft;
+    if (draft.uploaded || draft.media_path || draft.thumb_path) add.draft = add.draft || draft;
   } finally {
     add.busy = false;
     renderAdd();
@@ -311,7 +359,8 @@ function setupAdd() {
         add.msg = "";
         break;
       case "drop-file":
-        setFile(null);
+        dropFile(Number(b.dataset.i));
+        add.msg = "";
         break;
       case "kind":
         d.kind = b.dataset.kind;
@@ -353,11 +402,8 @@ function setupAdd() {
   });
   page.addEventListener("change", (e) => {
     if (e.target.dataset.field === "file") {
-      setFile(e.target.files[0]);
-      if (add.draft && !add.editing) {
-        add.draft.media_path = "";
-        add.draft.tmp_path = "";
-      }
+      addFiles([...e.target.files]);
+      e.target.value = "";
       renderAdd();
     }
   });
@@ -378,19 +424,20 @@ async function takeSharedContent() {
     const metaRes = await cache.match("share/meta");
     if (!metaRes) return false;
     const meta = await metaRes.json();
-    const fileRes = meta.hasFile ? await cache.match("share/file") : null;
+    const files = [];
+    for (let i = 0; i < (meta.files || []).length; i++) {
+      const res = await cache.match(`share/file-${i}`);
+      if (res) files.push(new File([await res.blob()], meta.files[i].name || `partage-${i + 1}`, { type: meta.files[i].type }));
+      await cache.delete(`share/file-${i}`);
+    }
     await cache.delete("share/meta");
-    await cache.delete("share/file");
     resetAdd();
     const url = cleanUrl(meta.url || firstUrl(meta.text) || firstUrl(meta.title));
     add.url = url;
     const rest = [meta.title, meta.text].filter(Boolean).join("\n").replace(/https?:\/\/\S+/g, "").trim();
     add.text = rest;
-    if (fileRes) {
-      const blob = await fileRes.blob();
-      setFile(new File([blob], meta.fileName || "partage", { type: meta.fileType || blob.type }));
-    }
-    return Boolean(url || add.file || rest);
+    addFiles(files);
+    return Boolean(url || add.files.length || rest);
   } catch {
     return false;
   }
