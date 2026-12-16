@@ -19,6 +19,9 @@ const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Expose-Headers": "x-bon-gaucho-version",
+  // permet de vérifier quelle version est déployée sur Supabase
+  "x-bon-gaucho-version": "2026-12-17-sources",
 };
 
 const json = (body: unknown, status = 200) =>
@@ -291,16 +294,33 @@ async function askGemini(parts: unknown[], withUrlTool: boolean) {
 const geminiText = (data: any) => (data.candidates?.[0]?.content?.parts ?? []).map((p: { text?: string }) => p.text ?? "").join("");
 
 /** Appel brut à Gemini, en essayant les modèles l'un après l'autre */
-async function callGemini(body: Record<string, unknown>) {
+// Supabase coupe une fonction vers 150 s sans renvoyer d'erreur lisible : on s'arrête avant
+const DEADLINE_MS = 120_000;
+
+async function callGemini(body: Record<string, unknown>, deadline = Date.now() + DEADLINE_MS) {
   if (!GEMINI_KEY) throw new HttpError(500, "Clé Gemini absente : ajoute le secret GEMINI_API_KEY dans Supabase.");
   let last = 0;
   let lastMsg = "";
   for (const model of MODELS) {
-    const res = await fetch(`${GEMINI}/v1beta/models/${model}:generateContent`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY },
-      body: JSON.stringify(body),
-    });
+    const left = deadline - Date.now();
+    if (left < 10_000) {
+      last = 504;
+      break;
+    }
+    let res: Response;
+    try {
+      res = await fetch(`${GEMINI}/v1beta/models/${model}:generateContent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(Math.min(left, 90_000)),
+      });
+    } catch {
+      // trop long ou coupé : modèle suivant s'il reste du temps
+      last = 504;
+      lastMsg = "";
+      continue;
+    }
     const data = await res.json().catch(() => ({}));
     if (res.ok) return data;
     last = res.status;
@@ -310,6 +330,7 @@ async function callGemini(body: Record<string, unknown>) {
   }
   if (last === 429) throw new HttpError(429, "Quota gratuit de l'IA épuisé pour le moment : réessaie plus tard, ou écris la description toi-même.");
   if (last === 400 && /API key/i.test(lastMsg)) throw new HttpError(500, "Clé Gemini refusée : vérifie le secret GEMINI_API_KEY.");
+  if (last === 504) throw new HttpError(504, "L'IA a mis trop de temps à répondre : réessaie dans un moment.");
   throw new HttpError(502, `Erreur de l'IA (${last}) ${lastMsg}`.trim());
 }
 
@@ -351,11 +372,12 @@ async function resolveLink(uri: string) {
 }
 
 async function findSources(title: string, description: string, url: string) {
+  // on garde ~20 s pour vérifier les liens trouvés
   const data = await callGemini({
     contents: [{ role: "user", parts: [{ text: sourcesPrompt(title, description, url) }] }],
     tools: [{ google_search: {} }],
     generationConfig: { temperature: 0.2 },
-  });
+  }, Date.now() + 105_000);
   const ai = parseJson(geminiText(data));
   const gm = data.candidates?.[0]?.groundingMetadata ?? {};
   // pages réellement trouvées par la recherche Google

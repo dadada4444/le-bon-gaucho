@@ -79,7 +79,20 @@ async function analyze(input) {
 
 /** Demande à l'IA d'autres sources (recherche Google) qui confirment ou contredisent le post */
 async function findSources({ title, description, url }) {
-  return callAnalyze({ mode: "sources", title: title || "", description: description || "", url: url || "" });
+  let r;
+  try {
+    r = await callAnalyze({ mode: "sources", title: title || "", description: description || "", url: url || "" });
+  } catch (err) {
+    if (/injoignable/.test(err.message)) {
+      throw new Error("La recherche de sources a été coupée avant la fin. Garde l'appli ouverte et l'écran allumé pendant la recherche, puis réessaie. Si ça recommence, vérifie que la fonction « analyze » a bien été redéployée dans Supabase.");
+    }
+    throw err;
+  }
+  // ancienne version de la fonction (elle ne connaît pas la recherche de sources)
+  if (!r || !Array.isArray(r.confirm)) {
+    throw new Error("La fonction IA sur Supabase n'est pas à jour : remplace le code de « analyze » par le nouveau index.ts, puis Deploy.");
+  }
+  return r;
 }
 
 /** Le post a-t-il au moins une source ? */
@@ -95,7 +108,9 @@ async function callAnalyze(body) {
       /* réponse non JSON */
     }
     if (!msg && /Failed to send|fetch/i.test(error.message || "")) msg = "La fonction IA est injoignable (pas encore installée dans Supabase ?).";
-    throw new Error(msg || error.message || "L'IA n'a pas répondu.");
+    const status = error.context?.status;
+    if (!msg && (status === 504 || status === 546)) msg = "L'IA a mis trop de temps à répondre (limite de Supabase) : réessaie.";
+    throw new Error(msg || `${error.message || "L'IA n'a pas répondu."}${status ? ` (${status})` : ""}`);
   }
   return data;
 }
