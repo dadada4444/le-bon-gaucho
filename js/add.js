@@ -11,6 +11,8 @@ const add = {
   draft: null, // proposition en cours { kind, title, description, categories:Set, suggested:[], thumbnail_url, thumb_path, media_path }
   busy: false,
   msg: "",
+  srcPromise: null, // recherche de sources en cours
+  srcMsg: "",
 };
 
 // Instagram bloque les serveurs : la méthode qui marche toujours, c'est l'enregistrement d'écran
@@ -27,7 +29,51 @@ const isVideo = (f) => f.type.startsWith("video/");
 const isImage = (f) => f.type.startsWith("image/");
 
 function emptyDraft() {
-  return { kind: "article", title: "", description: "", categories: new Set(), suggested: [], thumbnail_url: "", thumb_path: "", media_path: "", source: "" };
+  return { kind: "article", title: "", description: "", categories: new Set(), suggested: [], thumbnail_url: "", thumb_path: "", media_path: "", source: "", sources: null, sourcesChanged: false };
+}
+
+/** Bloc « Sources » du brouillon : trouvées automatiquement après l'analyse, ou à la demande */
+function draftSourcesHtml() {
+  const d = add.draft;
+  if (!d) return "";
+  if (add.srcPromise) return `<div class="label">Sources</div><p class="small muted src-busy">🔎 L'IA cherche d'autres sources qui confirment ou contredisent ce post… (jusqu'à une minute, tu peux continuer à corriger)</p>`;
+  const has = hasSources(d.sources);
+  return `<div class="label">Sources <span class="muted small">(touche ✕ pour retirer une source)</span></div>
+    ${has ? `<div class="sources">${sourcesBody(d.sources, true)}</div>` : ""}
+    ${add.srcMsg ? `<p class="small">${add.srcMsg}</p>` : ""}
+    <button type="button" class="btn ghost" data-act="find-sources">🔎 ${has ? "Relancer la recherche de sources" : "Chercher des sources (confirment / contredisent)"}</button>`;
+}
+
+function renderDraftSources() {
+  const el = document.getElementById("draft-sources");
+  if (el) el.innerHTML = draftSourcesHtml();
+}
+
+/** Lance la recherche de sources pour le brouillon (sans bloquer le reste du formulaire) */
+function runSourceSearch() {
+  const d = add.draft;
+  if (!d || add.srcPromise) return;
+  if (!d.title.trim() && !d.description.trim()) {
+    add.srcMsg = "Écris d'abord un titre ou une description.";
+    renderDraftSources();
+    return;
+  }
+  add.srcMsg = "";
+  add.srcPromise = findSources({ title: d.title, description: d.description, url: d.url })
+    .then((s) => {
+      if (hasSources(s)) {
+        d.sources = s;
+        d.sourcesChanged = true;
+      } else add.srcMsg = "Aucune source fiable trouvée pour ce post.";
+    })
+    .catch((err) => {
+      add.srcMsg = `❌ ${escapeHtml(err.message)}`;
+    })
+    .finally(() => {
+      add.srcPromise = null;
+      if (add.draft === d) renderDraftSources();
+    });
+  renderDraftSources();
 }
 
 function addHtml() {
@@ -87,6 +133,7 @@ function addHtml() {
       <input data-field="newcat" placeholder="Nouvelle catégorie…" maxlength="40" />
       <button type="button" class="btn ghost" data-act="add-cat">Ajouter</button>
     </div>
+    <div id="draft-sources">${draftSourcesHtml()}</div>
     <div class="actions">
       ${editing ? `<button type="button" class="btn ghost" data-act="cancel-edit">Annuler</button>` : ""}
       <button type="button" class="btn primary" data-act="publish" ${add.busy ? "disabled" : ""}>${editing ? "💾 Enregistrer" : "✅ Publier"}</button>
@@ -111,7 +158,7 @@ function clearFiles() {
 
 function resetAdd() {
   clearFiles();
-  Object.assign(add, { editing: null, draft: null, busy: false, msg: "", url: "", text: "" });
+  Object.assign(add, { editing: null, draft: null, busy: false, msg: "", url: "", text: "", srcPromise: null, srcMsg: "" });
 }
 
 /** Ajoute des fichiers (les trop lourds ou en trop sont refusés avec un message) */
@@ -250,6 +297,7 @@ async function runAnalyze() {
   renderAdd();
   const draft = add.draft || emptyDraft();
   let tmpToRemove = [];
+  let analyzed = false;
   try {
     if (add.files.length && !draft.uploaded) await uploadAll(draft);
     const paths = (draft.uploaded || []).map((u) => u.path);
@@ -274,6 +322,7 @@ async function runAnalyze() {
     add.msg = r.warning && !(add.files.length && /instagram/.test(r.source || ""))
       ? /instagram/.test(r.source || "") ? IG_HELP : `⚠️ ${escapeHtml(r.warning)}`
       : "Vérifie, corrige si besoin, puis publie.";
+    analyzed = true;
   } catch (err) {
     tmpToRemove = [];
     add.msg = `❌ ${escapeHtml(err.message)}${add.draft ? "" : `<br><button type="button" class="link-btn" data-act="manual">Écrire la description moi-même</button>`}`;
@@ -282,6 +331,11 @@ async function runAnalyze() {
     add.busy = false;
     renderAdd();
     removeFiles(tmpToRemove).catch(() => {});
+    // nouvelle analyse : on cherche aussi d'autres sources sur le sujet
+    if (analyzed) {
+      draft.sources = null;
+      runSourceSearch();
+    }
   }
 }
 
@@ -293,8 +347,12 @@ async function publish() {
   }
   add.busy = true;
   renderAdd();
-  setMsg(add.editing ? "Enregistrement…" : "Publication…");
   try {
+    if (add.srcPromise) {
+      setMsg("🔎 On attend la fin de la recherche de sources…");
+      await add.srcPromise;
+    }
+    setMsg(add.editing ? "Enregistrement…" : "Publication…");
     const categories = await ensureCategories([...d.categories]);
     const url = add.editing ? cleanUrl(d.url) || null : d.url || null;
     const fields = {
@@ -308,6 +366,8 @@ async function publish() {
       media_path: d.media_path || null,
       categories,
     };
+    // (on n'envoie les sources que si elles ont changé : l'appli marche même sans la colonne en base)
+    if (d.sourcesChanged) fields.sources = hasSources(d.sources) ? d.sources : null;
     if (add.editing) {
       await updatePost(add.editing.id, fields);
       toast("✅ Modifié !");
@@ -338,6 +398,7 @@ function openEditor(post) {
     media_path: post.media_path || "",
     source: post.source,
     url: post.url || "",
+    sources: post.sources ? structuredClone(post.sources) : null, // copie : ✕ ne touche pas le post avant l'enregistrement
   };
   if (location.hash === "#ajouter") renderAdd();
   else location.hash = "#ajouter";
@@ -385,6 +446,16 @@ function setupAdd() {
       case "publish":
         publish();
         return;
+      case "find-sources":
+        runSourceSearch();
+        return;
+      case "drop-source": {
+        const list = d.sources?.[b.dataset.side];
+        if (list) list.splice(Number(b.dataset.i), 1);
+        d.sourcesChanged = true;
+        renderDraftSources();
+        return;
+      }
       case "cancel-edit":
         resetAdd();
         location.hash = "#news";

@@ -11,6 +11,8 @@ const news = {
   cats: new Set(),
   q: "",
   open: new Set(), // posts dont la description est dépliée
+  openSrc: new Set(), // posts dont les sources sont dépliées
+  busySrc: new Set(), // posts dont on cherche les sources en ce moment
   baseline: null, // date de la visite précédente
 };
 
@@ -56,6 +58,49 @@ function thumbOf(p) {
   return safeUrl(p.thumbnail_url);
 }
 
+/** Une liste de sources (✅ confirment ou ❌ contredisent) ; removable : bouton ✕ (brouillon) */
+function sourceList(list, side, removable) {
+  return `<ul class="src-list">${list
+    .map((s, i) => {
+      const url = safeUrl(s.url);
+      return `<li>
+        ${url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(s.title || s.site || url)}</a>` : escapeHtml(s.title || "")}
+        ${s.site ? `<span class="muted small">· ${escapeHtml(s.site)}</span>` : ""}
+        ${removable ? `<button type="button" class="link-btn small" data-act="drop-source" data-side="${side}" data-i="${i}" aria-label="Retirer cette source">✕</button>` : ""}
+        ${s.summary ? `<div class="small">${escapeHtml(s.summary)}</div>` : ""}
+      </li>`;
+    })
+    .join("")}</ul>`;
+}
+
+/** Bloc « Sources » : résumé + listes qui confirment / contredisent */
+function sourcesBody(s, removable = false) {
+  const confirm = s.confirm || [];
+  const refute = s.refute || [];
+  return `
+    ${s.claim ? `<p class="small"><b>Affirmation vérifiée :</b> ${escapeHtml(s.claim)}</p>` : ""}
+    ${s.verdict ? `<p class="small src-verdict">${escapeHtml(s.verdict)}</p>` : ""}
+    <div class="src-side ok"><div class="src-head">✅ Confirment (${confirm.length})</div>${confirm.length ? sourceList(confirm, "confirm", removable) : `<p class="muted small">Aucune source trouvée.</p>`}</div>
+    <div class="src-side ko"><div class="src-head">❌ Contredisent ou nuancent (${refute.length})</div>${refute.length ? sourceList(refute, "refute", removable) : `<p class="muted small">Aucune source trouvée.</p>`}</div>
+    <p class="muted small">Sources trouvées par l'IA via une recherche Google${s.checked_at ? ` le ${shortDate(new Date(s.checked_at))}` : ""} : à vérifier avant de les citer.</p>`;
+}
+
+function sourcesSummary(s) {
+  const c = s.confirm?.length || 0;
+  const r = s.refute?.length || 0;
+  return `🔎 Sources : <span class="src-ok">✅ ${c} confirme${c > 1 ? "nt" : ""}</span> · <span class="src-ko">❌ ${r} contredi${r > 1 ? "sent" : "t"}</span>`;
+}
+
+function cardSources(p) {
+  if (news.busySrc.has(p.id)) return `<p class="small muted src-busy">🔎 Recherche de sources en cours…</p>`;
+  if (!hasSources(p.sources)) return "";
+  const open = news.openSrc.has(p.id);
+  return `<div class="sources">
+    <button type="button" class="src-toggle" data-act="toggle-src" aria-expanded="${open}">${sourcesSummary(p.sources)} <span class="muted">${open ? "▲" : "▼"}</span></button>
+    ${open ? sourcesBody(p.sources) : ""}
+  </div>`;
+}
+
 function postCard(p) {
   const k = KIND[p.kind] || KIND.article;
   const img = thumbOf(p);
@@ -75,10 +120,12 @@ function postCard(p) {
       <p class="desc${long && !open ? " clamp" : ""}">${escapeHtml(p.description)}</p>
       ${long ? `<button type="button" class="link-btn" data-act="toggle">${open ? "Réduire" : "Lire la suite"}</button>` : ""}
       <div class="chips">${p.categories.map((c) => `<button type="button" class="chip small${news.cats.has(c) ? " on" : ""}" data-act="cat" data-cat="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join("")}</div>
+      ${cardSources(p)}
       <div class="card-foot">
         <span class="muted small">${escapeHtml(p.author_name || "?")} · ${timeLabel(p.created_at)}</span>
         <span class="card-actions">
           <button type="button" class="icon-btn small" data-act="share" aria-label="Partager">📤</button>
+          ${isAdmin() ? `<button type="button" class="icon-btn small" data-act="find-sources" aria-label="${hasSources(p.sources) ? "Relancer la recherche de sources" : "Chercher des sources"}" title="${hasSources(p.sources) ? "Relancer la recherche de sources" : "Chercher des sources"}" ${news.busySrc.has(p.id) ? "disabled" : ""}>🔎</button>` : ""}
           ${isAdmin() ? `<button type="button" class="icon-btn small" data-act="edit" aria-label="Modifier">✏️</button><button type="button" class="icon-btn small" data-act="delete" aria-label="Supprimer">🗑️</button>` : ""}
         </span>
       </div>
@@ -171,6 +218,11 @@ function setupNews() {
       news.from = news.to = "";
     } else if (act === "toggle" && post) {
       news.open.has(post.id) ? news.open.delete(post.id) : news.open.add(post.id);
+    } else if (act === "toggle-src" && post) {
+      news.openSrc.has(post.id) ? news.openSrc.delete(post.id) : news.openSrc.add(post.id);
+    } else if (act === "find-sources" && post) {
+      await searchPostSources(post);
+      return;
     } else if (act === "share" && post) {
       await sharePost(post);
       return;
@@ -196,15 +248,48 @@ function setupNews() {
   });
 }
 
+/** (Admin) cherche des sources pour un post déjà publié et les enregistre */
+async function searchPostSources(post) {
+  if (news.busySrc.has(post.id)) return;
+  if (hasSources(post.sources) && !confirm("Relancer la recherche ? Les sources actuelles seront remplacées.")) return;
+  news.busySrc.add(post.id);
+  renderNews();
+  try {
+    const s = await findSources(post);
+    if (!hasSources(s)) {
+      toast("Aucune source fiable trouvée pour ce post.");
+      return;
+    }
+    await updatePost(post.id, { sources: s });
+    news.openSrc.add(post.id);
+    toast(`🔎 ${s.confirm.length} source(s) qui confirment, ${s.refute.length} qui contredisent.`);
+  } catch (err) {
+    toast(`❌ ${err.message}`);
+  } finally {
+    news.busySrc.delete(post.id);
+    renderNews();
+  }
+}
+
+/** Texte des sources, pour le partage */
+function sourcesText(s) {
+  if (!hasSources(s)) return "";
+  const lines = (list) => list.map((x) => `• ${x.title || x.site} : ${x.url}`).join("\n");
+  return [
+    s.confirm?.length ? `\n\n✅ Sources qui confirment :\n${lines(s.confirm)}` : "",
+    s.refute?.length ? `\n\n❌ Sources qui contredisent :\n${lines(s.refute)}` : "",
+  ].join("");
+}
+
 /** Partage (ou copie) d'un post : pratique pour le ressortir en plein débat */
 async function sharePost(p) {
   const url = safeUrl(p.url);
-  const text = `${p.title}\n\n${p.description}${url ? `\n\n${url}` : ""}`;
+  const text = `${p.title}\n\n${p.description}${url ? `\n\n${url}` : ""}${sourcesText(p.sources)}`;
   try {
     if (navigator.share) {
       await navigator.share({ title: p.title, text: `${p.title}
 
-${p.description}`, url: url || undefined });
+${p.description}${sourcesText(p.sources)}`, url: url || undefined });
       return;
     }
   } catch (err) {

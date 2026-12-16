@@ -2,6 +2,7 @@
 // Le Bon Gaucho : fonction serveur « analyze » (Supabase Edge Function)
 // Reçoit un lien, un texte et/ou un fichier déjà envoyé dans le stockage,
 // demande à Gemini une description + des catégories, et renvoie la proposition.
+// Avec { mode: "sources" } : cherche sur Google d'autres sources qui confirment / contredisent le post.
 // La clé Gemini est un secret Supabase (GEMINI_API_KEY) : elle n'est jamais dans l'appli.
 // ============================================================
 
@@ -278,12 +279,20 @@ function parseJson(text: string) {
 }
 
 async function askGemini(parts: unknown[], withUrlTool: boolean) {
-  if (!GEMINI_KEY) throw new HttpError(500, "Clé Gemini absente : ajoute le secret GEMINI_API_KEY dans Supabase.");
   const body: Record<string, unknown> = {
     contents: [{ role: "user", parts }],
     generationConfig: { temperature: 0.2 },
   };
   if (withUrlTool) body.tools = [{ url_context: {} }];
+  return parseJson(geminiText(await callGemini(body)));
+}
+
+// deno-lint-ignore no-explicit-any
+const geminiText = (data: any) => (data.candidates?.[0]?.content?.parts ?? []).map((p: { text?: string }) => p.text ?? "").join("");
+
+/** Appel brut à Gemini, en essayant les modèles l'un après l'autre */
+async function callGemini(body: Record<string, unknown>) {
+  if (!GEMINI_KEY) throw new HttpError(500, "Clé Gemini absente : ajoute le secret GEMINI_API_KEY dans Supabase.");
   let last = 0;
   let lastMsg = "";
   for (const model of MODELS) {
@@ -293,10 +302,7 @@ async function askGemini(parts: unknown[], withUrlTool: boolean) {
       body: JSON.stringify(body),
     });
     const data = await res.json().catch(() => ({}));
-    if (res.ok) {
-      const text = (data.candidates?.[0]?.content?.parts ?? []).map((p: { text?: string }) => p.text ?? "").join("");
-      return parseJson(text);
-    }
+    if (res.ok) return data;
     last = res.status;
     lastMsg = data?.error?.message ?? "";
     // modèle inconnu / surchargé / quota de ce modèle épuisé → modèle suivant
@@ -307,6 +313,110 @@ async function askGemini(parts: unknown[], withUrlTool: boolean) {
   throw new HttpError(502, `Erreur de l'IA (${last}) ${lastMsg}`.trim());
 }
 
+// ---------- Sources qui confirment / contredisent un post (recherche Google via Gemini) ----------
+type Source = { title: string; url: string; site: string; summary: string };
+
+function sourcesPrompt(title: string, description: string, url: string) {
+  return `Un groupe d'amis archive des contenus pour leurs débats. Voici un contenu archivé :
+Titre : ${title}
+${url ? `Lien d'origine : ${url}\n` : ""}Description : ${description}
+
+1. Repère l'affirmation principale du contenu (ou les 1 à 2 affirmations factuelles vérifiables).
+2. Fais des recherches Google pour trouver d'AUTRES sources sérieuses (presse, études, rapports officiels, fact-checks, déclarations d'experts) qui CONFIRMENT ces affirmations, et d'autres qui les CONTREDISENT ou les nuancent fortement. Cherche activement dans les deux sens, en français et en anglais, y compris chez les fact-checkeurs (AFP Factuel, Les Décodeurs, CheckNews…).
+3. N'utilise QUE des pages réellement trouvées par tes recherches. N'invente jamais de source ni de lien. N'utilise pas le lien d'origine lui-même.
+
+Réponds UNIQUEMENT avec un objet JSON (sans texte autour) :
+{
+  "claim": "l'affirmation principale, en une phrase",
+  "verdict": "1 à 2 phrases neutres : ce que disent les sources trouvées, dans l'ensemble",
+  "confirm": [{ "site": "domaine.fr", "title": "titre de la page", "url": "lien exact de la page", "summary": "1 à 2 phrases : ce que dit cette source qui va dans le sens du contenu" }],
+  "refute": [{ "site": "…", "title": "…", "url": "…", "summary": "1 à 2 phrases : ce que dit cette source qui contredit ou nuance le contenu" }]
+}
+0 à 4 sources par liste ; une liste peut rester vide si tu n'as rien trouvé de solide. Tout en français.
+Si le contenu est une opinion sans affirmation vérifiable, dis-le dans "verdict" et cherche quand même des sources sur les faits évoqués.`;
+}
+
+const sameHost = (a: string, b: string) => !!a && !!b && (a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`));
+
+/** Les liens trouvés par Gemini passent par une redirection Google : on récupère la vraie adresse */
+async function resolveLink(uri: string) {
+  try {
+    const res = await fetch(uri, { redirect: "manual", signal: AbortSignal.timeout(6000) });
+    const loc = res.headers.get("location");
+    await res.body?.cancel();
+    return loc && /^https?:\/\//i.test(loc) ? loc : uri;
+  } catch {
+    return uri;
+  }
+}
+
+async function findSources(title: string, description: string, url: string) {
+  const data = await callGemini({
+    contents: [{ role: "user", parts: [{ text: sourcesPrompt(title, description, url) }] }],
+    tools: [{ google_search: {} }],
+    generationConfig: { temperature: 0.2 },
+  });
+  const ai = parseJson(geminiText(data));
+  const gm = data.candidates?.[0]?.groundingMetadata ?? {};
+  // pages réellement trouvées par la recherche Google
+  // deno-lint-ignore no-explicit-any
+  const raw: { uri: string; title: string }[] = (gm.groundingChunks ?? []).map((c: any) => ({ uri: String(c?.web?.uri ?? ""), title: String(c?.web?.title ?? "") })).slice(0, 20);
+  const chunks = await Promise.all(
+    raw.map(async (c) => {
+      const real = c.uri ? await resolveLink(c.uri) : "";
+      const host = real.includes("vertexaisearch") ? c.title.toLowerCase().replace(/^www\./, "") : hostOf(real);
+      return { url: real, host, used: false };
+    }),
+  );
+  // deno-lint-ignore no-explicit-any
+  const supports: { text: string; idx: number[] }[] = (gm.groundingSupports ?? []).map((s: any) => ({
+    text: String(s?.segment?.text ?? "").trim(),
+    idx: Array.isArray(s?.groundingChunkIndices) ? s.groundingChunkIndices : [],
+  }));
+  const origin = url.replace(/[?#].*$/, "");
+  const seen = new Set<string>();
+
+  // Chaque source proposée par l'IA doit correspondre à une page vraiment trouvée : sinon on l'écarte
+  const pick = (list: unknown): Source[] => {
+    const out: Source[] = [];
+    for (const it of Array.isArray(list) ? list : []) {
+      if (!it || typeof it !== "object" || out.length >= 4) continue;
+      const item = it as Record<string, unknown>;
+      const summary = String(item.summary ?? "").trim().slice(0, 500);
+      const wantUrl = String(item.url ?? "").trim();
+      const wantHost = String(item.site ?? "").trim().toLowerCase().replace(/^www\./, "") || hostOf(wantUrl);
+      let chunk = chunks.find((c) => c.url && c.url === wantUrl) ??
+        chunks.find((c) => !c.used && sameHost(c.host, wantHost)) ??
+        chunks.find((c) => sameHost(c.host, wantHost));
+      if (!chunk && summary) {
+        const sup = supports.find((s) => s.text.length > 15 && (summary.includes(s.text) || s.text.includes(summary.slice(0, 60))));
+        const i = sup?.idx.find((n) => chunks[n] && !chunks[n].used);
+        if (i !== undefined) chunk = chunks[i];
+      }
+      if (!chunk?.url) continue;
+      const key = chunk.url.replace(/[?#].*$/, "");
+      if (seen.has(key) || (origin && key === origin)) continue;
+      seen.add(key);
+      chunk.used = true;
+      out.push({
+        title: String(item.title ?? "").trim().slice(0, 200) || chunk.host,
+        url: chunk.url,
+        site: chunk.host || wantHost,
+        summary,
+      });
+    }
+    return out;
+  };
+
+  return {
+    claim: String(ai.claim ?? "").slice(0, 400),
+    verdict: String(ai.verdict ?? "").slice(0, 600),
+    confirm: pick(ai.confirm),
+    refute: pick(ai.refute),
+    checked_at: new Date().toISOString(),
+  };
+}
+
 // ---------- Point d'entrée ----------
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
@@ -314,6 +424,13 @@ Deno.serve(async (req) => {
   try {
     const { headers } = await caller(req);
     const input = await req.json().catch(() => ({}));
+    if (input.mode === "sources") {
+      const title = typeof input.title === "string" ? input.title.trim().slice(0, 300) : "";
+      const description = typeof input.description === "string" ? input.description.trim().slice(0, 6000) : "";
+      const link = typeof input.url === "string" ? input.url.trim().slice(0, 2000) : "";
+      if (!title && !description) throw new HttpError(400, "Il faut un titre ou une description pour chercher des sources.");
+      return json(await findSources(title, description, link));
+    }
     const url = typeof input.url === "string" ? input.url.trim().slice(0, 2000) : "";
     const text = typeof input.text === "string" ? input.text.trim().slice(0, 8000) : "";
     // un ou plusieurs fichiers (ex. captures d'un carrousel Instagram), 20 au plus (le max d'Instagram)

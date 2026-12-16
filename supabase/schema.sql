@@ -119,6 +119,7 @@ create table if not exists public.posts (
   media_path text,
   thumb_path text,
   categories text[] not null default '{}',
+  sources jsonb, -- { claim, verdict, confirm: [{title,url,site,summary}], refute: [...], checked_at }
   author_id uuid references auth.users (id) on delete set null,
   author_name text not null default '',
   created_at timestamptz not null default now(),

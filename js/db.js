@@ -74,9 +74,19 @@ async function removeFiles(paths) {
 
 /** Demande à l'IA (fonction serveur « analyze ») une description + des catégories */
 async function analyze(input) {
-  const { data, error } = await sb.functions.invoke("analyze", {
-    body: { ...input, categories: state.categories.map((c) => c.name) },
-  });
+  return callAnalyze({ ...input, categories: state.categories.map((c) => c.name) });
+}
+
+/** Demande à l'IA d'autres sources (recherche Google) qui confirment ou contredisent le post */
+async function findSources({ title, description, url }) {
+  return callAnalyze({ mode: "sources", title: title || "", description: description || "", url: url || "" });
+}
+
+/** Le post a-t-il au moins une source ? */
+const hasSources = (s) => Boolean(s && (s.confirm?.length || s.refute?.length));
+
+async function callAnalyze(body) {
+  const { data, error } = await sb.functions.invoke("analyze", { body });
   if (error) {
     let msg = "";
     try {
@@ -114,12 +124,18 @@ async function ensureCategories(names) {
   return out;
 }
 
+// Colonne « sources » absente (le script 003_sources.sql n'a pas encore été lancé) ?
+const missingSourcesColumn = (error) => /sources/i.test(error?.message || "") && /column|schema cache/i.test(error?.message || "");
+const SOURCES_SQL_MSG = "Sources non enregistrées : lance d'abord supabase/003_sources.sql dans Supabase (SQL Editor).";
+
 async function createPost(post) {
-  const { data, error } = await sb
-    .from("posts")
-    .insert({ ...post, author_id: state.user.id, author_name: state.profile.display_name || "" })
-    .select()
-    .single();
+  const row = { ...post, author_id: state.user.id, author_name: state.profile.display_name || "" };
+  let { data, error } = await sb.from("posts").insert(row).select().single();
+  if (error && missingSourcesColumn(error) && "sources" in row) {
+    delete row.sources;
+    ({ data, error } = await sb.from("posts").insert(row).select().single());
+    if (!error) toast(SOURCES_SQL_MSG);
+  }
   if (error) throw new Error(dbError(error));
   state.posts.unshift(data);
   return data;
@@ -127,6 +143,7 @@ async function createPost(post) {
 
 async function updatePost(id, fields) {
   const { data, error } = await sb.from("posts").update({ ...fields, updated_at: new Date().toISOString() }).eq("id", id).select().single();
+  if (error && missingSourcesColumn(error)) throw new Error(SOURCES_SQL_MSG);
   if (error) throw new Error(dbError(error));
   const i = state.posts.findIndex((p) => p.id === id);
   if (i >= 0) state.posts[i] = data;
